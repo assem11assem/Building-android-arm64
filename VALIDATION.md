@@ -1,0 +1,16 @@
+# Validation status
+
+Checks performed on this package before delivery:
+
+- All three GitHub Actions workflow YAML files parsed successfully with PyYAML.
+- Every inline `run:` shell block in the three workflows passed `bash -n`.
+- All standalone shell scripts passed `bash -n`.
+- The embedded cloud-init bootstrap script extracted from the build workflow passed `bash -n`.
+- A credential hygiene scan found no PEM/key/certificate files or embedded Azure client secrets, GitHub PATs, or private-key headers.
+- Workflow triggers, job dependencies, cleanup conditions, run-specific resource names, and region/VM-size allow-lists were inspected.
+
+Not performed:
+
+- No Azure resources were created and no GitHub App, GitHub Environment, or OIDC trust was configured. Those steps require the repository owner's Azure and GitHub accounts.
+- No live GitHub Actions run or Android build was executed. Therefore this package is prepared and statically syntax-checked, but it is not represented as a proven successful build. Azure SKU quota/capacity and upstream build compatibility must be confirmed by the first run.
+- `actionlint` and `shellcheck` were not available in the local validation environment.
