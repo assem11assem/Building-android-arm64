@@ -9,7 +9,7 @@ on:
         description: Azure VM region
         type: choice
         required: true
-        default: spaincentral
+        default: polandcentral
         options:
           - spaincentral
           - francecentral
@@ -20,10 +20,11 @@ on:
         description: Azure VM size (check your regional quota first)
         type: choice
         required: true
-        default: Standard_D16s_v5
+        default: Standard_E4as_v4
         options:
-          - Standard_D16s_v5
-          - Standard_D32s_v5
+          - Standard_E4as_v4
+          - Standard_E4_v4
+          - Standard_E4s_v3
       lunch_target:
         description: Android 15 WayDroid ARM64 product
         type: choice
@@ -87,7 +88,7 @@ jobs:
             *) echo "Region is not in the approved allow-list" >&2; exit 2 ;;
           esac
           case "$AZURE_VM_SIZE" in
-            Standard_D16s_v5|Standard_D32s_v5) ;;
+            Standard_E4as_v4|Standard_E4_v4|Standard_E4s_v3) ;;
             *) echo "VM size is not allowed by this workflow" >&2; exit 2 ;;
           esac
 
@@ -200,6 +201,24 @@ jobs:
           fi
           mount "$BUILD_ROOT" || mount -a
           mkdir -p "$BUILD_ROOT/runner-work" "$BUILD_ROOT/ccache" "$BUILD_ROOT/tmp"
+
+          # Android builds can exceed 32 GiB RAM. Add a 32-GiB swapfile on
+          # the dedicated 512-GB build disk; swap is a safety margin, not
+          # a substitute for physical RAM and can make compilation slower.
+          SWAPFILE="$BUILD_ROOT/swapfile"
+          if [[ ! -f "$SWAPFILE" ]]; then
+            fallocate -l 32G "$SWAPFILE"
+            chmod 600 "$SWAPFILE"
+            mkswap "$SWAPFILE"
+          fi
+          if ! swapon --show=NAME --noheadings | grep -Fxq "$SWAPFILE"; then
+            swapon "$SWAPFILE"
+          fi
+          if ! grep -qF "$SWAPFILE none swap sw 0 0" /etc/fstab; then
+            echo "$SWAPFILE none swap sw 0 0" >> /etc/fstab
+          fi
+          sysctl -w vm.swappiness=20
+
           chown -R "$RUNNER_USER:$RUNNER_USER" "$BUILD_ROOT"
 
           mkdir -p "$RUNNER_DIR"
@@ -292,13 +311,14 @@ jobs:
     name: Sync and compile Android 15 ARM64 images
     needs: provision
     runs-on: ${{ needs.provision.outputs.runner_label }}
-    timeout-minutes: 360
+    timeout-minutes: 1440
     permissions:
       contents: read
     env:
       ANDROID_BRANCH: lineage-22.2
       WAYDROID_BRANCH: lineage-22.2
       LUNCH_TARGET: ${{ inputs.lunch_target }}
+      BUILD_JOBS: "2"
     steps:
       - name: Check out workflow scripts
         uses: actions/checkout@v4
