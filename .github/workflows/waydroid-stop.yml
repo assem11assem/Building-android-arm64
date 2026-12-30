@@ -1,0 +1,135 @@
+name: STOP WayDroid Azure build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Numeric GitHub Actions run ID of the WayDroid build to stop
+        required: true
+        type: string
+
+permissions:
+  actions: write
+  contents: read
+  id-token: write
+
+jobs:
+  stop:
+    permissions:
+      actions: write
+      contents: read
+      id-token: write
+    name: Cancel build and delete its Azure VM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: azure-build
+    env:
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      BUILD_RUN_ID: ${{ inputs.build_run_id }}
+    steps:
+      - name: Check out cleanup script
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate run ID and identify its current attempt
+        id: verify
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RUN_ID" =~ ^[0-9]+$ ]] || { echo "build_run_id must contain digits only" >&2; exit 2; }
+          : "${AZURE_RESOURCE_GROUP:?Set AZURE_RESOURCE_GROUP in the azure-build environment variables}"
+          run_json="$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN_ID}")"
+          workflow_id="$(jq -r '.workflow_id // empty' <<<"$run_json")"
+          attempt="$(jq -r '.run_attempt // empty' <<<"$run_json")"
+          [[ "$workflow_id" =~ ^[0-9]+$ ]] || { echo "Could not identify the workflow for run $BUILD_RUN_ID" >&2; exit 2; }
+          workflow_path="$(gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow_id}" --jq '.path')"
+          if [[ "$workflow_path" != ".github/workflows/waydroid-arm64-build.yml" ]]; then
+            echo "Run $BUILD_RUN_ID is not the WayDroid Azure build workflow; refusing to cancel it." >&2
+            exit 2
+          fi
+          [[ "$attempt" =~ ^[0-9]+$ ]] || { echo "Could not determine run attempt" >&2; exit 2; }
+          echo "attempt=$attempt" >> "$GITHUB_OUTPUT"
+          echo "Verified WayDroid build run $BUILD_RUN_ID, attempt $attempt."
+
+      - name: Cancel the original GitHub Actions run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --method POST "/repos/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN_ID}/cancel" || true
+
+      - name: Create temporary GitHub App token for runner cleanup
+        id: app-token
+        if: ${{ always() && steps.verify.outcome == 'success' }}
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GH_RUNNER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GH_RUNNER_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-administration: write
+
+      - name: Remove the ephemeral runner registration if it still exists
+        if: ${{ always() && steps.verify.outcome == 'success' && steps.app-token.outputs.token != '' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RUNNER_NAME: waydroid-${{ inputs.build_run_id }}-${{ steps.verify.outputs.attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          runners="$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100")"
+          runner_id="$(jq -r --arg name "$RUNNER_NAME" '.runners[]? | select(.name == $name) | .id' <<<"$runners" | head -n1)"
+          if [[ -n "$runner_id" && "$runner_id" != "null" ]]; then
+            echo "Removing leftover GitHub runner registration $RUNNER_NAME ($runner_id)."
+            gh api --method DELETE "/repos/${GITHUB_REPOSITORY}/actions/runners/${runner_id}"
+          else
+            echo "No leftover GitHub runner registration found."
+          fi
+
+      - name: Azure login (OIDC)
+        if: ${{ always() && steps.verify.outcome == 'success' }}
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deallocate and delete the temporary VM and its attached resources
+        if: ${{ always() && steps.verify.outcome == 'success' }}
+        shell: bash
+        env:
+          BUILD_ATTEMPT: ${{ steps.verify.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          vm_name="wd-${BUILD_RUN_ID}-${BUILD_ATTEMPT}"
+          # Azure resource creation/deletion is asynchronous. Retry failed
+          # delete passes and require three empty observations (60s apart)
+          # before declaring the run prefix clear. Empty checks are one minute
+          # apart to allow a cancelled ARM deployment to finish creating late resources.
+          empty_passes=0
+          for pass in $(seq 1 10); do
+            echo "Cleanup pass $pass/10 for $vm_name"
+            if ! ./scripts/azure/cleanup-run.sh "$AZURE_RESOURCE_GROUP" "$vm_name"; then
+              echo "Resources may still be deleting; will re-check." >&2
+            fi
+            remaining="$(az resource list --resource-group "$AZURE_RESOURCE_GROUP" \
+              --query "[?starts_with(name, '$vm_name')].id" --output tsv)"
+            if [[ -z "$remaining" ]]; then
+              empty_passes=$((empty_passes + 1))
+              if (( empty_passes >= 3 )); then
+                echo "No resources remain for $vm_name across three checks."
+                exit 0
+              fi
+              sleep 60
+            else
+              empty_passes=0
+              printf 'Still visible in Azure:\n%s\n' "$remaining"
+              sleep 30
+            fi
+          done
+          echo "Cleanup did not converge; run STOP again or inspect the resource group." >&2
+          exit 1
