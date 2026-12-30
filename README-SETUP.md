@@ -107,14 +107,15 @@ If the repository belongs to an organization, you can optionally use GitHub App 
 
 ## 4. Check Azure VM size/quota before starting
 
-The workflow offers these sizes:
+The workflow offers these quota-compatible candidates:
 
 | Size | vCPU | RAM | Use |
 |---|---:|---:|---|
-| `Standard_D16s_v5` | 16 | 64 GiB | Default; reasonable starting point |
-| `Standard_D32s_v5` | 32 | 128 GiB | Faster, but consumes more student credit and quota |
+| `Standard_E4as_v4` | 4 | 32 GiB | Default; AMD EPYC, selected for the supplied Poland Central quota/SKU results |
+| `Standard_E4_v4` | 4 | 32 GiB | Intel alternative; unrestricted in the supplied Poland Central and Spain Central SKU checks |
+| `Standard_E4s_v3` | 4 | 32 GiB | Intel alternative; unrestricted in the supplied Poland Central SKU check |
 
-The workflow checks that the dedicated resource group exists. Azure may still reject VM creation if the SKU is unavailable in that region, your subscription's regional or DSv5-family vCPU quota is insufficient, or capacity is unavailable. Check **Azure Portal -> Subscriptions -> Usage + quotas** for each region; the deployment itself is the final availability check. Your allowed-region list is hard-coded into the workflow:
+The observed limits were six regional vCPUs and four vCPUs in the corresponding EASv4/Ev4/ESv3 families, so these 4-vCPU options fit the reported quotas. The workflow checks that the dedicated resource group exists. Azure may still reject VM creation if actual capacity is unavailable. A `Restrictions: []` result from `az vm list-skus` indicates no reported subscription restriction for that SKU/region; it is not a capacity reservation. Azure checks regional quota, VM-family quota, and capacity separately. See [Microsoft's vCPU quota documentation](https://learn.microsoft.com/azure/virtual-machines/quotas). Your allowed-region list is hard-coded into the workflow:
 
 - `uaenorth`
 - `polandcentral`
@@ -129,13 +130,13 @@ The build creates a 128-GiB OS disk and a 512-GiB Premium SSD data disk. The dat
 1. Open **Actions -> Build WayDroid ARM64 (Azure ephemeral runner)**.
 2. Click **Run workflow**.
 3. Select one of your five permitted regions.
-4. Select `Standard_D16s_v5` unless your quota permits the larger size and you want to spend more credit for a faster compile.
+4. Select `Standard_E4as_v4` in `polandcentral` for the quota values you supplied. The workflow also offers `Standard_E4_v4` and `Standard_E4s_v3` as alternatives. The workflow uses two build jobs and a 32-GiB swapfile because this 32-GiB VM is below the Android build documentation's recommended physical RAM. Swap can reduce out-of-memory failures but is much slower than RAM and does not guarantee the build will finish.
 5. Use `lineage_waydroid_arm64-bp1a-userdebug` for the standard ARM64 product. `arm64_only` targets omit 32-bit compatibility.
 6. Leave `Publish release` off for an Actions artifact, or turn it on to create a public GitHub prerelease after a successful build.
 
 The build artifact contains `system.img`, `vendor.img`, `manifest.xml`, `build-info.txt`, `SHA256SUMS`, build status, and a build log. Actions artifacts are retained for 30 days. A public prerelease, when enabled, is permanent until you delete it. A cancelled or forcibly killed build may not upload partial images; the STOP workflow prioritizes terminating the VM and removing billable resources.
 
-The source/build process may take several hours. The workflow sets a six-hour build-job timeout. If you increase that timeout, also increase `STALE_AFTER_SECONDS` in `.github/workflows/waydroid-reaper.yml` to a value comfortably above the maximum expected run duration plus provisioning/cleanup time; otherwise the hourly reaper could mistake a long active build for an abandoned one. Azure compute and disk charges continue for the duration.
+The source/build process may take many hours on this constrained 4-vCPU/32-GiB VM. The workflow pins compilation to two jobs, creates a 32-GiB swapfile on the 512-GiB build disk, and sets a 24-hour build-job timeout. Android's recommended physical memory is higher; swap is much slower than RAM and does not guarantee a successful build. An hourly reaper deletes tagged resources older than 30 hours, leaving a six-hour cleanup grace period after the build timeout. Azure compute and disk charges continue for the duration. Use the STOP workflow to terminate a build earlier.
 
 ### Manual emergency stop from Azure Cloud Shell
 
@@ -172,7 +173,7 @@ There are two supported ways:
 
 Cleanup deliberately **deallocates and then deletes** the per-run VM, OS disk, data disk, NIC, public IP, NSG, and VNet. This is stronger than merely stopping the VM: managed disks and network resources can continue to incur charges when a VM is only deallocated. The shared resource group and identity are preserved.
 
-An hourly reaper also deletes tagged per-run resources older than eight hours (including a tagged data disk if VM provisioning never completed) in case a workflow or cleanup job is interrupted. This is a safety net, not a replacement for cancelling a build normally.
+An hourly reaper also deletes tagged per-run resources older than 30 hours (including a tagged data disk if VM provisioning never completed) in case a workflow or cleanup job is interrupted. The build job has a 24-hour timeout, leaving a six-hour cleanup grace period. This is a safety net, not a replacement for cancelling a build normally.
 
 ## 7. Important limits and troubleshooting
 
@@ -194,3 +195,8 @@ An hourly reaper also deletes tagged per-run resources older than eight hours (i
 - [GitHub App installation tokens](https://github.com/actions/create-github-app-token)
 - [GitHub self-hosted runner security guidance](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)
 - [GitHub workflow cancellation behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation)
+
+
+## Student quota configuration
+
+This revision defaults to `Standard_E4as_v4` in `polandcentral`, with alternatives `Standard_E4_v4` and `Standard_E4s_v3`. It pins compilation to two jobs and enables a 32-GiB swapfile on the attached build disk. This is a resource-constrained configuration: 32 GiB RAM is below Android's recommended physical memory and swap does not guarantee success. `Restrictions: []` from `az vm list-skus` is not a capacity guarantee; Azure checks quota and capacity separately.
