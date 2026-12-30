@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-ANDROID_BRANCH="${ANDROID_BRANCH:-lineage-22.2}"
-WAYDROID_BRANCH="${WAYDROID_BRANCH:-lineage-22.2}"
-LUNCH_TARGET="${LUNCH_TARGET:-lineage_waydroid_arm64-bp1a-userdebug}"
-BUILD_JOBS="${BUILD_JOBS:-$(nproc --all)}"
+# CI has no interactive terminal; keep tput/envsetup output quiet.
+export TERM="${TERM:-dumb}"
+
+ANDROID_VERSION="${ANDROID_VERSION:-16}"
+PRODUCT_VARIANT="${PRODUCT_VARIANT:-arm64}"
+BUILD_JOBS="${BUILD_JOBS:-2}"
 BUILD_ROOT="${BUILD_ROOT:-/mnt/build}"
 SOURCE_DIR="$BUILD_ROOT/android"
 CCACHE_DIR="$BUILD_ROOT/ccache"
@@ -13,10 +15,41 @@ LOG_DIR="$BUILD_ROOT/logs"
 LOG_FILE="$LOG_DIR/build.log"
 BUILD_START_UTC="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
 
-case "$LUNCH_TARGET" in
-  lineage_waydroid_arm64-bp1a-userdebug|lineage_waydroid_arm64_only-bp1a-userdebug|lineage_waydroid_arm64-userdebug|lineage_waydroid_arm64_only-userdebug) ;;
-  *) echo "Unsupported lunch target: $LUNCH_TARGET" >&2; exit 2 ;;
+# WayDroid-ATV source/manifest branches and Android release IDs are pinned
+# explicitly. Android 17 ARM64 is an experimental source build: the upstream
+# 2026-10-17 Android 17 release did not publish ARM64 images.
+case "$ANDROID_VERSION" in
+  16)
+    ANDROID_BRANCH="lineage-23.2"
+    WAYDROID_BRANCH="lineage-23.2"
+    WAYDROID_PATCH_SDK="36"
+    RELEASE_ID="bp4a"       # Android 16 QPR2
+    ANDROID_LABEL="Android 16 QPR2 / LineageOS 23.2"
+    ;;
+  17)
+    ANDROID_BRANCH="lineage-24.0"
+    WAYDROID_BRANCH="lineage-24.0"
+    WAYDROID_PATCH_SDK="37"
+    RELEASE_ID="cp2a"       # Android 17 QPR0
+    ANDROID_LABEL="Android 17 QPR0 / LineageOS 24.0 (experimental ARM64)"
+    ;;
+  *)
+    echo "Unsupported ANDROID_VERSION: $ANDROID_VERSION (choose 16 or 17)" >&2
+    exit 2
+    ;;
 esac
+
+case "$PRODUCT_VARIANT" in
+  arm64|arm64_only) ;;
+  *) echo "Unsupported PRODUCT_VARIANT: $PRODUCT_VARIANT (choose arm64 or arm64_only)" >&2; exit 2 ;;
+esac
+
+LUNCH_TARGET="${LUNCH_TARGET:-lineage_waydroid_${PRODUCT_VARIANT}-${RELEASE_ID}-userdebug}"
+EXPECTED_LUNCH_PREFIX="lineage_waydroid_${PRODUCT_VARIANT}-${RELEASE_ID}-"
+if [[ "$LUNCH_TARGET" != "$EXPECTED_LUNCH_PREFIX"* ]]; then
+  echo "Lunch target '$LUNCH_TARGET' does not match Android $ANDROID_VERSION / $PRODUCT_VARIANT" >&2
+  exit 2
+fi
 
 if [[ "$(uname -m)" != "x86_64" ]]; then
   echo "The Azure build host must be x86_64; got $(uname -m)" >&2
@@ -51,8 +84,8 @@ mkdir -p "$TMPDIR"
 
 printf '\n=== WayDroid ARM64 Android build ===\n'
 printf 'started_utc=%s\n' "$BUILD_START_UTC"
-printf 'android_branch=%s\nwaydroid_branch=%s\nlunch_target=%s\nbuild_jobs=%s\n' \
-  "$ANDROID_BRANCH" "$WAYDROID_BRANCH" "$LUNCH_TARGET" "$BUILD_JOBS"
+printf 'android_version=%s\nandroid_label=%s\nandroid_branch=%s\nwaydroid_branch=%s\nwaydroid_patch_sdk=%s\nproduct_variant=%s\nlunch_target=%s\nbuild_jobs=%s\n' \
+  "$ANDROID_VERSION" "$ANDROID_LABEL" "$ANDROID_BRANCH" "$WAYDROID_BRANCH" "$WAYDROID_PATCH_SDK" "$PRODUCT_VARIANT" "$LUNCH_TARGET" "$BUILD_JOBS"
 printf 'host=%s\n' "$(uname -a)"
 printf 'memory='; free -h
 printf 'disk='; df -h "$BUILD_ROOT"
@@ -104,11 +137,23 @@ cd "$SOURCE_DIR"
 repo init -u https://github.com/LineageOS/android.git -b "$ANDROID_BRANCH" --git-lfs
 repo sync build/make
 
+export WAYDROID_PATCH_SDK
 MANIFEST_SCRIPT="$BUILD_ROOT/generate-waydroid-manifest.sh"
 curl -fsSL \
   "https://raw.githubusercontent.com/WayDroid-ATV/android_vendor_waydroid/${WAYDROID_BRANCH}/manifest_scripts/generate-manifest.sh" \
   -o "$MANIFEST_SCRIPT"
 bash "$MANIFEST_SCRIPT"
+
+# The Android 16/17 manifests already point external/stagefright-plugins at
+# refs/heads/14-x86/ffmpeg-7.1. Check and log the resolved declaration instead
+# of applying the old Android 15 one-off rewrite.
+STAGEFRIGHT_MANIFEST="$SOURCE_DIR/.repo/local_manifests/02-waydroid.xml"
+if [[ -f "$STAGEFRIGHT_MANIFEST" ]]; then
+  grep 'path="external/stagefright-plugins"' "$STAGEFRIGHT_MANIFEST" || true
+else
+  echo "ERROR: WayDroid manifest not found at $STAGEFRIGHT_MANIFEST" >&2
+  exit 1
+fi
 
 repo sync -j"$BUILD_JOBS"
 source build/envsetup.sh
@@ -134,8 +179,12 @@ done
 
 repo manifest -r > "$ARTIFACT_DIR/manifest.xml"
 {
+  echo "android_version=$ANDROID_VERSION"
+  echo "android_label=$ANDROID_LABEL"
   echo "android_branch=$ANDROID_BRANCH"
   echo "waydroid_branch=$WAYDROID_BRANCH"
+  echo "waydroid_patch_sdk=$WAYDROID_PATCH_SDK"
+  echo "product_variant=$PRODUCT_VARIANT"
   echo "lunch_target=$LUNCH_TARGET"
   echo "build_jobs=$BUILD_JOBS"
   echo "build_host=$(uname -m)"
