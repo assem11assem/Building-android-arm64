@@ -83,7 +83,7 @@ else
   az ad app federated-credential update --id "$APP_OBJECT_ID" --federated-credential-id "$FIC_ID" --parameters "$FIC_JSON" --output none
 fi
 
-EXISTING_ASSIGNMENTS="$(az role assignment list --assignee-object-id "$SP_OBJECT_ID" --scope "$RG_ID" --all --query "[?roleDefinitionName=='Contributor'] | length(@)" --output tsv)"
+EXISTING_ASSIGNMENTS="$(az role assignment list --assignee-object-id "$SP_OBJECT_ID" --resource-group "$RG" --query "[?roleDefinitionName=='Contributor'] | length(@)" --output tsv)"
 if [[ "$EXISTING_ASSIGNMENTS" == "0" ]]; then
   az role assignment create \
     --assignee-object-id "$SP_OBJECT_ID" \
