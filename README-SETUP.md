@@ -1,202 +1,177 @@
-# WayDroid ARM64 Azure/GitHub Actions builder
+# WayDroid ARM64 Android 16/17 builder (Azure ephemeral GitHub Actions runner)
 
-This package builds the WayDroid-ATV Android 15 / LineageOS 22.2 ARM64 `system.img` and `vendor.img` using a disposable Azure x86-64 VM. The VM registers as a **one-job ephemeral GitHub Actions runner**, builds on a 512-GiB data disk, uploads the build outputs to GitHub Actions, and is then deallocated and deleted.
+This repository builds WayDroid-ATV ARM64 `system.img` and `vendor.img` images on a disposable Azure x86-64 VM. The VM registers as a one-job GitHub Actions self-hosted runner, builds on a 512-GiB data disk, uploads artifacts, and is then deleted. Azure authentication uses GitHub OIDC; no Azure client secret or certificate is stored in this repository.
 
-The build follows the upstream [WayDroid-ATV BUILDING.md](https://github.com/WayDroid-ATV/waydroid-builds/blob/main/BUILDING.md), including the LineageOS 22.2 manifest, the WayDroid manifest generator, `apply-waydroid-patches`, and separate `systemimage` / `vendorimage` targets.
+## Supported build choices
+
+| Workflow choice | Android / LineageOS | Android source branch | WayDroid manifest branch | Manifest SDK | Lunch release ID | Status |
+|---|---|---|---|---:|---|---|
+| `16` (default) | Android 16 QPR2 / LineageOS 23.2 | `lineage-23.2` | `lineage-23.2` | 36 | `bp4a` | Recommended first build |
+| `17` | Android 17 QPR0 / LineageOS 24.0 | `lineage-24.0` | `lineage-24.0` | 37 | `cp2a` | Experimental ARM64 source build |
+
+The workflow also lets you choose `arm64` or `arm64_only`. The standard `arm64` product is the default. `arm64_only` omits 32-bit compatibility. Product definitions for ARM64 and ARM64-only are present in the corresponding WayDroid device-tree branches.
+
+**Android 17 limitation:** the WayDroid-ATV `20261017` Android 17 QPR0 release explicitly says that ARM64 images are not available. The Android 17 manifest and device tree expose ARM64 source targets, so this workflow can attempt a source build, but the result is experimental and is not an upstream-published ARM64 image. Android 17/API 37 has also been reported to need newer WayDroid host Binder/AIDL support; a successfully built image may not start with an older WayDroid host package. Test Android 16 first.
+
+The upstream `BUILDING.md` currently documents A14/A15 command examples; this package extends its documented process to the actual upstream Android 16/17 manifest generators and ARM64 product definitions. The pinned branches, manifest SDK and lunch release IDs are recorded in `build-info.txt` and `manifest.xml` for every successful build.
 
 ## What is and is not secret
 
-- **Azure authentication uses GitHub OIDC.** There is no Azure client secret, certificate, or Azure private key in this repository or in the build VM. The Azure client ID, tenant ID, subscription ID, and resource-group name are identifiers/configuration values stored as GitHub Environment variables.
-- A small GitHub App is used only to create temporary self-hosted-runner registration tokens and remove leftover runner registrations. Its PEM private key is stored as a **GitHub Environment secret**, never committed to the public repository. Only the trusted GitHub-hosted `provision`, `cleanup`, and `STOP` jobs receive it; the Android build job does not receive it or Azure credentials.
-- The one-hour GitHub runner registration token is generated at runtime, masked in Actions logs, passed to Azure as cloud-init data, and used only to register the ephemeral runner. It is not a permanent Azure credential.
-- The VM has no inbound network rule. It connects outbound to GitHub. The ephemeral runner is configured with `--no-default-labels` and only a unique per-run label, so ordinary jobs targeting `self-hosted`, `linux`, or `x64` cannot match it; the runner is removed with the VM after the build. The runner has build-time `sudo` privileges, so anyone who can modify the protected default branch or dispatch trusted workflows must be treated as a privileged repository maintainer.
+- **Azure authentication uses GitHub OIDC.** No Azure client secret, certificate, or Azure private key is placed in this repository or passed to the Android build job.
+- Store `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, and `AZURE_RESOURCE_GROUP` as GitHub Environment variables in `azure-build`. These are identifiers/configuration values, not passwords.
+- A GitHub App is used to create short-lived runner registration tokens and remove leftover runner registrations. Store its PEM key only as the `GH_RUNNER_APP_PRIVATE_KEY` secret in the protected GitHub Environment. Store the corresponding App Client ID as `GH_RUNNER_APP_CLIENT_ID` variable. Install the App on this repository and grant Repository permissions: Administration **Read and write**, Metadata **Read-only**.
+- The GitHub App must be installed on the account that owns this repository and specifically granted access to this repository. Creating the App alone is not sufficient; an uninstalled App causes `GET /repos/OWNER/REPO/installation` to return 404.
+- The Android build job does not receive the GitHub App PEM key or Azure OIDC permission. The registration token is short-lived, masked in Actions logs, and used by the VM to register an ephemeral runner.
+- The VM has no inbound NSG rule. It connects outbound to GitHub. The runner uses only a unique per-run label and `--no-default-labels`.
 
-Keep this repository's build workflow `workflow_dispatch`-only. Do not add `pull_request` or `pull_request_target` workflows that run on this self-hosted runner. GitHub warns that self-hosted runners in public repositories can be exposed to code from fork pull requests if those workflows are allowed to run on them.
+Keep the build workflow `workflow_dispatch`-only. Do not add pull-request workflows that execute untrusted code on this self-hosted runner. Anyone who can modify the protected default branch or dispatch trusted workflows must be treated as a privileged maintainer because the VM runner has build-time sudo access.
 
-## 1. Put these files in your repository
+## Files
 
-Copy the contents of this package into the root of your public GitHub repository, preserving the paths:
+- `.github/workflows/waydroid-arm64-build.yml` — provisions the Azure VM, runs the build, uploads artifacts and performs cleanup.
+- `.github/workflows/waydroid-stop.yml` — cancels a selected build and retries Azure cleanup.
+- `.github/workflows/waydroid-reaper.yml` — hourly removal of abandoned per-run resources older than 30 hours.
+- `scripts/azure/bootstrap-azure-oidc.sh` — one-time Entra/OIDC setup.
+- `scripts/azure/cleanup-run.sh` — deletes one run's VM and dependent resources.
+- `scripts/build/build-waydroid-arm64.sh` — Android 16/17 source sync and ARM64 compilation.
 
-- `.github/workflows/waydroid-arm64-build.yml`
-- `.github/workflows/waydroid-stop.yml`
-- `.github/workflows/waydroid-reaper.yml`
-- `scripts/azure/bootstrap-azure-oidc.sh`
-- `scripts/azure/cleanup-run.sh`
-- `scripts/build/build-waydroid-arm64.sh`
+Copy the package contents into the root of your public GitHub repository and preserve the paths. Commit them to the protected default branch.
 
-Commit them to the protected default branch (for example `main`). The build workflow is manual only; it does not run on pushes or pull requests.
+## 1. Azure OIDC setup (one time)
 
-## 2. Create the Azure OIDC identity (one time)
-
-Open Azure Cloud Shell (Bash) or a trusted computer with Azure CLI and `jq` installed. Sign in to the Azure for Students subscription that contains the resource-group quota you intend to use:
+Open Azure Cloud Shell (Bash), sign in, and select the Azure for Students subscription:
 
 ```bash
 az login
 az account set --subscription '<YOUR-STUDENT-SUBSCRIPTION-ID>'
 ```
 
-From the repository root, run:
+From a trusted checkout of the repository, run:
 
 ```bash
-chmod +x scripts/azure/bootstrap-azure-oidc.sh
-./scripts/azure/bootstrap-azure-oidc.sh OWNER/REPOSITORY rg-waydroid-build spaincentral auto
+bash scripts/azure/bootstrap-azure-oidc.sh OWNER/REPOSITORY rg-waydroid-build polandcentral auto
 ```
 
-The last argument is the OIDC subject style: `auto`, `legacy`, or `immutable`. `auto` detects GitHub's immutable format for repositories created on/after July 15, 2026. Use `immutable` for an older repository that was renamed/transferred after that date or explicitly opted in; use `legacy` for an older repository still using name-based subjects. The script prints the exact subject it registered.
+Replace `OWNER/REPOSITORY` with the exact repository name. The script creates a dedicated resource group, Entra application/service principal, GitHub federated credential, and grants Contributor only on that resource group. It prints four values for the GitHub Environment variables:
 
-Replace `OWNER/REPOSITORY` with the exact GitHub owner and repository. The script:
+- `AZURE_CLIENT_ID`
+- `AZURE_TENANT_ID`
+- `AZURE_SUBSCRIPTION_ID`
+- `AZURE_RESOURCE_GROUP`
 
-1. Creates the dedicated resource group `rg-waydroid-build`.
-2. Creates a Microsoft Entra application and service principal.
-3. Configures a federated credential for this repository's current GitHub OIDC subject (the script detects the legacy or immutable owner/repository-ID format) and audience `api://AzureADTokenExchange`.
-4. Grants the identity `Contributor` only on the dedicated build resource group, not the whole subscription.
+If the resource group and Entra identity already exist, the setup script is intended to reuse them. It does not store an Azure client secret.
 
-If your university tenant blocks application registration or role assignment, an Entra/Azure administrator must perform those steps. Do not work around a policy by placing an Owner credential in the public repository. GitHub changed the default OIDC subject for repositories created after July 15, 2026 to include immutable owner/repository IDs; the setup script handles that case. Custom OIDC subject templates need a matching federated subject instead.
+Resource providers must be registered once by an authorized subscription user. In Cloud Shell:
 
-The script prints four values. The Azure client ID, tenant ID and subscription ID are identifiers, not passwords or private keys; they do not authenticate on their own. The federated credential is what permits only the matching GitHub OIDC token to exchange for a short-lived Azure token. In GitHub, open **Settings -> Environments -> New environment** and create an environment named exactly:
+```bash
+az provider register --namespace Microsoft.Compute --wait
+az provider register --namespace Microsoft.Network --wait
+```
 
-`azure-build`
+Verify:
 
-Add these four values under **Environment variables** (not repository files):
+```bash
+az provider show --namespace Microsoft.Compute --query registrationState -o tsv
+az provider show --namespace Microsoft.Network --query registrationState -o tsv
+```
 
-| Variable | Value |
+Both should report `Registered`.
+
+## 2. GitHub App and Environment
+
+Create a GitHub App under the owner account. The Homepage URL can be the repository URL; no website or callback server is required. Disable the webhook. Install the App on `OWNER/REPOSITORY` using **Only select repositories**.
+
+App permissions:
+
+| Repository permission | Access |
 |---|---|
-| `AZURE_CLIENT_ID` | Client ID printed by the script |
-| `AZURE_TENANT_ID` | Tenant ID printed by the script |
-| `AZURE_SUBSCRIPTION_ID` | Subscription ID printed by the script |
-| `AZURE_RESOURCE_GROUP` | `rg-waydroid-build` (or the name you supplied) |
+| Administration | Read and write |
+| Metadata | Read-only |
 
-**Required security setting:** in the `azure-build` environment, set deployment branches to **Protected branches only** (or explicitly allow only your protected default branch). Protect that branch against unreviewed changes. The Azure OIDC subject is tied to the environment name; the environment's branch rule is what prevents a different branch from using the same trust relationship. Do **not** add required reviewers unless you are comfortable approving provision, cleanup, STOP, and scheduled reaper jobs separately; required reviewers can block automatic cleanup.
+Create the GitHub Environment `azure-build`. Add the four Azure values above as **variables**, then add:
 
-## GitHub App installation troubleshooting (important)
+- Variable: `GH_RUNNER_APP_CLIENT_ID`
+- Secret: `GH_RUNNER_APP_PRIVATE_KEY` (the complete PEM contents for the same installed App)
 
-Creating the GitHub App is not enough: you must also **install** it on the exact repository. The `create-github-app-token` action calls GitHub's repository-installation endpoint; a `404 Not Found` at `/repos/OWNER/REPO/installation` normally means the App is not installed on that repository, is installed under another owner, or the installation does not include that repository.
+Do not commit the PEM key, Azure credential files, or tokens.
 
-For this repository (`assem11assem/Building-android-arm64`):
+## 3. Azure Student VM quota configuration
 
-1. Open GitHub **Settings -> Developer settings -> GitHub Apps**.
-2. Open `waydroid-ephemeral-runner` (or the name you chose).
-3. In the App's left sidebar, select **Install App**. This is different from authorizing the App.
-4. Choose the personal account **assem11assem**.
-5. Choose **Only select repositories** and select **Building-android-arm64**.
-6. Click **Install**. If the App was already installed, open **Configure** and confirm `Building-android-arm64` is included.
-7. In the App settings, confirm Repository permissions include **Administration: Read and write** and **Metadata: Read-only**. If permissions were changed after installation, approve/update the installation when GitHub prompts you.
-8. Confirm `GH_RUNNER_APP_CLIENT_ID` is the App's **Client ID** (not the numeric App ID) and `GH_RUNNER_APP_PRIVATE_KEY` is the PEM private key generated by this same App.
+The supplied quota results showed a total regional vCPU limit of 6 and a four-vCPU quota for these older VM families. Exact SKU availability was checked using `az vm list-skus`:
 
-GitHub distinguishes installing an App on an account/repository from authorizing it for a user account. The installation is required for this workflow. See [GitHub's installation documentation](https://docs.github.com/en/apps/using-github-apps/installing-a-github-app-from-a-third-party).
+| Region | VM size | vCPUs | RAM | Reported SKU restriction |
+|---|---|---:|---:|---|
+| Poland Central | `Standard_E4as_v4` | 4 | 32 GiB | None (`Restrictions: []`) |
+| Poland Central | `Standard_E4_v4` | 4 | 32 GiB | None (`Restrictions: []`) |
+| Poland Central | `Standard_E4s_v3` | 4 | 32 GiB | None (`Restrictions: []`) |
+| Spain Central | `Standard_E4_v4` | 4 | 32 GiB | None (`Restrictions: []`) |
 
-## 3. Create the GitHub App used for the temporary runner (one time)
+The workflow defaults to `Standard_E4as_v4` in `polandcentral`; the other two Poland candidates are offered as alternatives. `Restrictions: []` is not a capacity reservation: Azure can still reject deployment for quota or regional capacity. The workflow does not request or raise quota.
 
-This App is only for requesting runner registration tokens, listing runners, and removing a leftover **repository-level ephemeral self-hosted runner** registration during cleanup. It is not used to access source code or publish releases. Do not grant it `Contents: write`, secrets, or workflow permissions.
+The VM uses Ubuntu 24.04, a 128-GiB OS disk and a 512-GiB Premium SSD data disk. The data disk holds the checkout, ccache, swapfile and outputs. The host is x86-64; the resulting Android images are ARM64.
 
-1. Open GitHub **Settings -> Developer settings -> GitHub Apps -> New GitHub App**.
-2. Give it a name such as `waydroid-ephemeral-runner`.
-3. Disable the webhook (the workflow does not need one).
-4. Under **Repository permissions**, set:
-   - `Administration`: **Read and write** (needed to request a runner registration token, list runners, and delete a leftover registration).
-   - `Metadata`: Read-only (GitHub requires this).
-5. Install the App on **only this repository**.
-6. Generate a private key and download the PEM file. Treat it like a password.
-7. In **Settings -> Environments -> azure-build**, add:
-   - Environment variable `GH_RUNNER_APP_CLIENT_ID`: the App's **Client ID** from its settings page.
-   - Environment secret `GH_RUNNER_APP_PRIVATE_KEY`: the entire PEM file, including the BEGIN/END lines.
+## 4. Run a build
 
-The App's private key is stored in GitHub's encrypted Environment secret store, not in the public repository, workflow YAML, artifacts, or release assets. It is a **GitHub App key, not an Azure key**. The trusted GitHub-hosted `provision`, `cleanup`, and `STOP` jobs use it briefly to create short-lived installation tokens. The long Android build job does not receive this secret. The runner is configured as ephemeral and normally unregisters itself after its one job; cleanup also removes its registration if cancellation or provisioning leaves it behind. The runner-registration token expires after one hour. Treat Environment secrets as secrets, and never paste the PEM into a workflow file, issue, log, or build script.
+Open **Actions -> Build WayDroid ARM64 (Azure ephemeral runner) -> Run workflow**.
 
-If the repository belongs to an organization, you can optionally use GitHub App workload federation instead of storing the App PEM; that feature is currently documented as a public preview and requires an organization-owned private GitHub App. The Azure OIDC setup above is independent of that choice.
+Recommended first run:
 
-## 4. Check Azure VM size/quota before starting
+- Region: `polandcentral`
+- VM size: `Standard_E4as_v4`
+- Android version: `16` (Android 16 QPR2 / LineageOS 23.2)
+- Product variant: `arm64`
+- Publish release: `false`
 
-The workflow offers these quota-compatible candidates:
+Android 17 selects LineageOS 24.0 and QPR0 `cp2a`; treat that run as experimental. Do not select Android 17 expecting an upstream-published ARM64 image—the workflow compiles one from the ARM64 source product if the source build succeeds.
 
-| Size | vCPU | RAM | Use |
-|---|---:|---:|---|
-| `Standard_E4as_v4` | 4 | 32 GiB | Default; AMD EPYC, selected for the supplied Poland Central quota/SKU results |
-| `Standard_E4_v4` | 4 | 32 GiB | Intel alternative; unrestricted in the supplied Poland Central and Spain Central SKU checks |
-| `Standard_E4s_v3` | 4 | 32 GiB | Intel alternative; unrestricted in the supplied Poland Central SKU check |
+The build uses two compilation jobs and a 32-GiB swapfile on the data disk. 32 GiB physical RAM is below the usual Android build recommendation; swap is much slower than RAM and does not guarantee success. The build job has a 24-hour timeout. A cold source sync plus compile may exceed that limit on a four-vCPU VM.
 
-The observed limits were six regional vCPUs and four vCPUs in the corresponding EASv4/Ev4/ESv3 families, so these 4-vCPU options fit the reported quotas. The workflow checks that the dedicated resource group exists. Azure may still reject VM creation if actual capacity is unavailable. A `Restrictions: []` result from `az vm list-skus` indicates no reported subscription restriction for that SKU/region; it is not a capacity reservation. Azure checks regional quota, VM-family quota, and capacity separately. See [Microsoft's vCPU quota documentation](https://learn.microsoft.com/azure/virtual-machines/quotas). Your allowed-region list is hard-coded into the workflow:
+A successful Actions artifact includes `system.img`, `vendor.img`, the pinned `manifest.xml`, `build-info.txt`, `SHA256SUMS`, build status and build log. Artifacts are retained for 30 days. Publishing is optional; if enabled, the images are uploaded to a public GitHub prerelease.
 
-- `uaenorth`
-- `polandcentral`
-- `spaincentral`
-- `francecentral`
-- `germanywestcentral`
+## 5. Live logs
 
-The build creates a 128-GiB OS disk and a 512-GiB Premium SSD data disk. The data disk is where the source tree, ccache, and build outputs live. The VM uses a Standard public IP for outbound internet, but its NSG is created with **no inbound rule** (`--nsg-rule NONE`).
+Open the running workflow under **Actions**, select the job **Sync and compile Android 16/17 ARM64 images**, and expand its steps. Source synchronization and the actual `make systemimage` / `make vendorimage` output stream into the step log. The VM also writes a full log under `/mnt/build/logs/build.log`; it is copied into the artifact directory when the build script exits normally.
 
-## 5. Run the build
+## 6. Stop or delete a build at any time
 
-1. Open **Actions -> Build WayDroid ARM64 (Azure ephemeral runner)**.
-2. Click **Run workflow**.
-3. Select one of your five permitted regions.
-4. Select `Standard_E4as_v4` in `polandcentral` for the quota values you supplied. The workflow also offers `Standard_E4_v4` and `Standard_E4s_v3` as alternatives. The workflow uses two build jobs and a 32-GiB swapfile because this 32-GiB VM is below the Android build documentation's recommended physical RAM. Swap can reduce out-of-memory failures but is much slower than RAM and does not guarantee the build will finish.
-5. Use `lineage_waydroid_arm64-bp1a-userdebug` for the standard ARM64 product. `arm64_only` targets omit 32-bit compatibility.
-6. Leave `Publish release` off for an Actions artifact, or turn it on to create a public GitHub prerelease after a successful build.
+**Preferred:** Actions -> **STOP WayDroid Azure build** -> Run workflow, and enter the numeric build run ID. The STOP workflow validates that run belongs to this build, cancels it, and retries deletion of that run's resources.
 
-The build artifact contains `system.img`, `vendor.img`, `manifest.xml`, `build-info.txt`, `SHA256SUMS`, build status, and a build log. Actions artifacts are retained for 30 days. A public prerelease, when enabled, is permanent until you delete it. A cancelled or forcibly killed build may not upload partial images; the STOP workflow prioritizes terminating the VM and removing billable resources.
+You can also press **Cancel workflow** on the original run. The `cleanup` job uses `always()` on a GitHub-hosted runner. If cancellation races with an in-flight Azure deployment, run STOP again; the hourly reaper is an additional safety net.
 
-The source/build process may take many hours on this constrained 4-vCPU/32-GiB VM. The workflow pins compilation to two jobs, creates a 32-GiB swapfile on the 512-GiB build disk, and sets a 24-hour build-job timeout. Android's recommended physical memory is higher; swap is much slower than RAM and does not guarantee a successful build. An hourly reaper deletes tagged resources older than 30 hours, leaving a six-hour cleanup grace period after the build timeout. Azure compute and disk charges continue for the duration. Use the STOP workflow to terminate a build earlier.
-
-### Manual emergency stop from Azure Cloud Shell
-
-List only WayDroid VMs in the build resource group:
+From Azure Cloud Shell, list active VMs:
 
 ```bash
 az vm list --resource-group rg-waydroid-build --show-details \
   --query "[?starts_with(name, 'wd-')].{Name:name,Power:powerState,Location:location}" -o table
 ```
 
-To stop compute but keep the VM and disks so you can potentially restart it later:
+To stop compute but retain disks for possible restart:
 
 ```bash
 az vm deallocate --resource-group rg-waydroid-build --name wd-RUN_ID-ATTEMPT
-az vm get-instance-view --resource-group rg-waydroid-build --name wd-RUN_ID-ATTEMPT \
-  --query "instanceView.statuses[?starts_with(code, 'PowerState/')].displayStatus" -o tsv
 ```
 
-Replace `RUN_ID-ATTEMPT` with the numeric run ID and attempt from the Actions run (the name format is `wd-<run_id>-<run_attempt>`). Deallocation stops VM compute billing, but managed disks and some network resources can still incur charges. To delete the entire run and its run-specific disks/networking instead, from the repository root run:
+Deallocation stops VM compute billing, but disks and some networking resources may continue to incur charges. To delete the entire run, from the repository checkout:
 
 ```bash
 bash scripts/azure/cleanup-run.sh rg-waydroid-build wd-RUN_ID-ATTEMPT
 ```
 
-**Warning:** the cleanup script permanently deletes that run's VM, OS/data disks and network resources, including any partial build data. It preserves the shared resource group and the long-lived OIDC identity.
+**Deletion permanently removes that run's VM, OS disk, data disk and networking resources, including the source tree, ccache and partial outputs.** It does not delete the shared resource group or OIDC identity.
 
-## 6. Stop the build at any time
+The hourly reaper removes tagged resources older than 30 hours. It is a backstop, not a replacement for pressing STOP. Scheduled GitHub workflows can be delayed by GitHub load.
 
-There are two supported ways:
+## 7. Important runtime caveat for Android 17
 
-**Normal cancellation:** Open the running build under **Actions** and click **Cancel workflow**. The separate `cleanup` job uses `if: always()` on a GitHub-hosted runner, so cancellation/failure still invokes Azure cleanup. GitHub documents that jobs with `if: always()` continue through workflow cancellation. If the Azure VM creation request itself is still being processed when cancellation happens, a short race is possible; the STOP workflow retries cleanup and the hourly reaper is a final safety net.
+A successful build only proves that the images compiled. It does not prove that the installed WayDroid host package supports Android API 37's Binder/AIDL interfaces. Community reports have identified AIDL6/interface compatibility issues with older WayDroid host versions. Before attempting Android 17 on the Raspberry Pi, check/update the host WayDroid package and keep a known-good Android 16 image available.
 
-**Explicit stop workflow:** Open **Actions -> STOP WayDroid Azure build -> Run workflow**. Enter only the numeric run ID shown in the build run URL. The workflow verifies that the run is this WayDroid build, determines the current rerun attempt automatically, cancels it, and retries VM/resource deletion.
+## References
 
-Cleanup deliberately **deallocates and then deletes** the per-run VM, OS disk, data disk, NIC, public IP, NSG, and VNet. This is stronger than merely stopping the VM: managed disks and network resources can continue to incur charges when a VM is only deallocated. The shared resource group and identity are preserved.
-
-An hourly reaper also deletes tagged per-run resources older than 30 hours (including a tagged data disk if VM provisioning never completed) in case a workflow or cleanup job is interrupted. The build job has a 24-hour timeout, leaving a six-hour cleanup grace period. This is a safety net, not a replacement for cancelling a build normally.
-
-## 7. Important limits and troubleshooting
-
-- The ARM64 target does **not** mean the builder itself should be ARM64. This workflow runs the build on an Azure x86-64 Ubuntu VM and compiles ARM64 Android images.
-- The workflow follows the repository's `lineage-22.2` instructions. The ARM64 product is present in the upstream Android device tree; the guide's A15 lunch target is adapted from `x86_64` to `arm64`.
-- If `lunch` reports that the `bp1a` product is unavailable, rerun with `lineage_waydroid_arm64-userdebug` (or the corresponding `arm64_only` choice). This keeps the target choice explicit rather than silently building a different product.
-- If provisioning reports `OperationNotAllowed`, `QuotaExceeded`, or `SkuNotAvailable`, try another listed region/size or request the relevant vCPU quota in Azure. Region access alone does not guarantee quota or current capacity.
-- If the build fails on a missing Ubuntu package, inspect `waydroid-artifacts/build.log` and add the dependency there; the WayDroid guide itself asks builders to resolve missing `apt` dependencies as needed.
-- Workflow jobs invoke repository shell scripts through `bash`, so they do not depend on Git preserving executable file mode. The cleanup script is idempotent and never deletes the shared resource group. It reports a failure if matching resources remain, so run STOP again if required. The hourly reaper is enabled by GitHub Actions scheduled workflows; scheduled workflows can be delayed by GitHub load.
-- Keep the environment variables and App PEM in GitHub Environment settings only. Never add them to `.yml`, `.sh`, issue comments, logs, or a GitHub Release.
-
-## Reference documentation
-
-- [WayDroid-ATV build instructions](https://github.com/WayDroid-ATV/waydroid-builds/blob/main/BUILDING.md)
-- [WayDroid-ATV Android 15 ARM64 product list](https://github.com/WayDroid-ATV/android_device_waydroid_waydroid/blob/lineage-22.2/AndroidProducts.mk)
-- [Azure login from GitHub Actions using OIDC](https://learn.microsoft.com/azure/developer/github/connect-from-azure-openid-connect)
-- [GitHub immutable OIDC subject claims (including the July 15, 2026 change)](https://docs.github.com/en/actions/reference/security/oidc#immutable-subject-claims)
-- [Azure CLI `az vm create` disk deletion and existing data-disk options](https://learn.microsoft.com/en-us/cli/azure/vm?view=azure-cli-latest)
-- [GitHub App installation tokens](https://github.com/actions/create-github-app-token)
-- [GitHub self-hosted runner security guidance](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners)
-- [GitHub workflow cancellation behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation)
-
-
-## Student quota configuration
-
-This revision defaults to `Standard_E4as_v4` in `polandcentral`, with alternatives `Standard_E4_v4` and `Standard_E4s_v3`. It pins compilation to two jobs and enables a 32-GiB swapfile on the attached build disk. This is a resource-constrained configuration: 32 GiB RAM is below Android's recommended physical memory and swap does not guarantee success. `Restrictions: []` from `az vm list-skus` is not a capacity guarantee; Azure checks quota and capacity separately.
+- [WayDroid-ATV build guide](https://github.com/WayDroid-ATV/waydroid-builds/blob/main/BUILDING.md)
+- [WayDroid-ATV Android 16 manifest generator](https://github.com/WayDroid-ATV/android_vendor_waydroid/blob/lineage-23.2/manifest_scripts/generate-manifest.sh)
+- [WayDroid-ATV Android 17 manifest generator](https://github.com/WayDroid-ATV/android_vendor_waydroid/blob/lineage-24.0/manifest_scripts/generate-manifest.sh)
+- [Android 16 ARM64 product definitions](https://github.com/WayDroid-ATV/android_device_waydroid_waydroid/blob/lineage-23.2/AndroidProducts.mk)
+- [Android 17 ARM64 product definitions](https://github.com/WayDroid-ATV/android_device_waydroid_waydroid/blob/lineage-24.0/AndroidProducts.mk)
+- [Android 17 QPR0 upstream release notes](https://github.com/WayDroid-ATV/waydroid-builds/releases/tag/20261017)
+- [Azure OIDC for GitHub Actions](https://learn.microsoft.com/azure/developer/github/connect-from-azure-openid-connect)
+- [GitHub App token action](https://github.com/actions/create-github-app-token)
