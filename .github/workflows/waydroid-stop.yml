@@ -113,7 +113,7 @@ jobs:
           empty_passes=0
           for pass in $(seq 1 10); do
             echo "Cleanup pass $pass/10 for $vm_name"
-            if ! ./scripts/azure/cleanup-run.sh "$AZURE_RESOURCE_GROUP" "$vm_name"; then
+            if ! bash scripts/azure/cleanup-run.sh "$AZURE_RESOURCE_GROUP" "$vm_name"; then
               echo "Resources may still be deleting; will re-check." >&2
             fi
             remaining="$(az resource list --resource-group "$AZURE_RESOURCE_GROUP" \
