@@ -1,0 +1,69 @@
+name: Reap stale WayDroid Azure resources
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  reap:
+    name: Remove build resources older than 8 hours
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: azure-build
+    env:
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      STALE_AFTER_SECONDS: "28800"
+    steps:
+      - name: Check out cleanup script
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Clean stale VMs and orphaned tagged build resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${AZURE_RESOURCE_GROUP:?Set AZURE_RESOURCE_GROUP in the azure-build environment variables}"
+          now_epoch="$(date -u +%s)"
+          resources="$(az resource list --resource-group "$AZURE_RESOURCE_GROUP" \
+            --query "[?tags.managedBy=='waydroid-github-actions'].{name:name,createdAt:tags.createdAt}" \
+            --output json)"
+
+          # A VM may never finish provisioning if cancellation happens during
+          # an ARM deployment. Its pre-created data disk is tagged before VM
+          # creation, so use tagged resources to discover the run prefix, not
+          # only the VM object. cleanup-run.sh then removes every resource with
+          # that unique prefix, including untagged NIC/VNet/NSG dependencies.
+          declare -A stale_runs=()
+          while IFS=$'\t' read -r resource_name created_at; do
+            [[ -z "$resource_name" || -z "$created_at" || "$created_at" == "null" ]] && continue
+            if [[ "$resource_name" =~ ^(wd-[0-9]+-[0-9]+) ]]; then
+              run_prefix="${BASH_REMATCH[1]}"
+              created_epoch="$(date -u -d "$created_at" +%s 2>/dev/null || echo 0)"
+              age=$((now_epoch - created_epoch))
+              if (( created_epoch > 0 && age > STALE_AFTER_SECONDS )); then
+                stale_runs["$run_prefix"]=1
+              fi
+            fi
+          done < <(jq -r '.[] | [.name, .createdAt] | @tsv' <<<"$resources")
+
+          for run_prefix in "${!stale_runs[@]}"; do
+            echo "Reaping stale WayDroid Azure resources for $run_prefix."
+            ./scripts/azure/cleanup-run.sh "$AZURE_RESOURCE_GROUP" "$run_prefix"
+          done
+
+          if ((${#stale_runs[@]} == 0)); then
+            echo "No stale WayDroid build resources found."
+          fi
