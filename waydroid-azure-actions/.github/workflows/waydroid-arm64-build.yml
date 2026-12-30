@@ -1,0 +1,409 @@
+name: Build WayDroid ARM64 (Azure ephemeral runner)
+
+permissions: {}
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: Azure VM region
+        type: choice
+        required: true
+        default: spaincentral
+        options:
+          - spaincentral
+          - francecentral
+          - germanywestcentral
+          - polandcentral
+          - uaenorth
+      vm_size:
+        description: Azure VM size (check your regional quota first)
+        type: choice
+        required: true
+        default: Standard_D16s_v5
+        options:
+          - Standard_D16s_v5
+          - Standard_D32s_v5
+      lunch_target:
+        description: Android 15 WayDroid ARM64 product
+        type: choice
+        required: true
+        default: lineage_waydroid_arm64-bp1a-userdebug
+        options:
+          - lineage_waydroid_arm64-bp1a-userdebug
+          - lineage_waydroid_arm64_only-bp1a-userdebug
+          - lineage_waydroid_arm64-userdebug
+          - lineage_waydroid_arm64_only-userdebug
+      publish_release:
+        description: Publish the images as a public prerelease (otherwise keep a 30-day Actions artifact)
+        type: boolean
+        required: true
+        default: false
+
+
+concurrency:
+  group: waydroid-azure-builder
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    name: Provision temporary Azure build VM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    environment: azure-build
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      runner_label: ${{ steps.meta.outputs.runner_label }}
+      vm_name: ${{ steps.meta.outputs.vm_name }}
+    env:
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      AZURE_LOCATION: ${{ inputs.region }}
+      AZURE_VM_SIZE: ${{ inputs.vm_size }}
+      RUNNER_LABEL: wd-${{ github.run_id }}-${{ github.run_attempt }}
+      RUNNER_NAME: waydroid-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Check out workflow scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set resource names
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "vm_name=wd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          echo "runner_label=wd-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${AZURE_RESOURCE_GROUP:?Set AZURE_RESOURCE_GROUP in the azure-build environment variables}"
+          case "$AZURE_LOCATION" in
+            uaenorth|polandcentral|spaincentral|francecentral|germanywestcentral) ;;
+            *) echo "Region is not in the approved allow-list" >&2; exit 2 ;;
+          esac
+          case "$AZURE_VM_SIZE" in
+            Standard_D16s_v5|Standard_D32s_v5) ;;
+            *) echo "VM size is not allowed by this workflow" >&2; exit 2 ;;
+          esac
+
+      - name: Azure login (OIDC; no Azure client secret)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Check Azure resource group
+        shell: bash
+        run: |
+          set -euo pipefail
+          az group show --name "$AZURE_RESOURCE_GROUP" --output none
+          echo "Resource group exists. Azure validates actual SKU availability and quota during VM creation."
+
+      - name: Create short-lived GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GH_RUNNER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GH_RUNNER_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-administration: write
+
+      - name: Request one-hour runner registration token
+        id: runner-token
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          token="$(gh api --method POST "/repos/${GITHUB_REPOSITORY}/actions/runners/registration-token" --jq '.token')"
+          test -n "$token"
+          echo "::add-mask::$token"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
+
+      - name: Create temporary data disk
+        shell: bash
+        env:
+          VM_NAME: ${{ steps.meta.outputs.vm_name }}
+        run: |
+          set -euo pipefail
+          az disk create \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --name "${VM_NAME}-data" \
+            --location "$AZURE_LOCATION" \
+            --size-gb 512 \
+            --sku Premium_LRS \
+            --tags managedBy=waydroid-github-actions createdAt="$(date -u +'%Y-%m-%dT%H:%M:%SZ')" runId="$GITHUB_RUN_ID" \
+            --output none
+
+      - name: Generate cloud-init bootstrap (short-lived registration token only)
+        shell: bash
+        env:
+          RUNNER_TOKEN: ${{ steps.runner-token.outputs.token }}
+          VM_NAME: ${{ steps.meta.outputs.vm_name }}
+          RUNNER_LABEL_VALUE: ${{ steps.meta.outputs.runner_label }}
+        run: |
+          set -euo pipefail
+          # %q safely quotes the token before placing it in the temporary cloud-init file.
+          TOKEN_Q="$(printf '%q' "$RUNNER_TOKEN")"
+          REPO_Q="$(printf '%q' "$GITHUB_REPOSITORY")"
+          NAME_Q="$(printf '%q' "$RUNNER_NAME")"
+          LABEL_Q="$(printf '%q' "$RUNNER_LABEL_VALUE")"
+          {
+            printf '%s\n' \
+              '#!/usr/bin/env bash' \
+              'set -Eeuo pipefail' \
+              "RUNNER_TOKEN=$TOKEN_Q" \
+              "REPOSITORY=$REPO_Q" \
+              "RUNNER_NAME=$NAME_Q" \
+              "RUNNER_LABEL=$LABEL_Q"
+            cat <<'BOOTSTRAP'
+          exec > >(tee -a /var/log/waydroid-runner-bootstrap.log) 2>&1
+          umask 077
+          RUNNER_USER=builder
+          RUNNER_DIR=/opt/actions-runner
+          BUILD_ROOT=/mnt/build
+
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl jq tar gzip git git-lfs sudo
+
+          if ! id "$RUNNER_USER" >/dev/null 2>&1; then
+            useradd --create-home --shell /bin/bash "$RUNNER_USER"
+          fi
+          printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$RUNNER_USER" >/etc/sudoers.d/90-waydroid-builder
+          chmod 0440 /etc/sudoers.d/90-waydroid-builder
+
+          # Azure attaches the first data disk at SCSI LUN 0.
+          DISK=/dev/disk/azure/scsi1/lun0
+          for attempt in $(seq 1 90); do
+            if [[ -b "$DISK" ]]; then break; fi
+            sleep 10
+          done
+          if [[ ! -b "$DISK" ]]; then
+            echo "Timed out waiting for the 512-GB build data disk at $DISK" >&2
+            exit 1
+          fi
+          if ! blkid "$DISK" >/dev/null 2>&1; then
+            mkfs.ext4 -F -m 0 "$DISK"
+          fi
+          mkdir -p "$BUILD_ROOT"
+          DISK_UUID="$(blkid -s UUID -o value "$DISK")"
+          if ! grep -q "$DISK_UUID" /etc/fstab; then
+            echo "UUID=$DISK_UUID $BUILD_ROOT ext4 defaults,nofail 0 2" >>/etc/fstab
+          fi
+          mount "$BUILD_ROOT" || mount -a
+          mkdir -p "$BUILD_ROOT/runner-work" "$BUILD_ROOT/ccache" "$BUILD_ROOT/tmp"
+          chown -R "$RUNNER_USER:$RUNNER_USER" "$BUILD_ROOT"
+
+          mkdir -p "$RUNNER_DIR"
+          cd "$RUNNER_DIR"
+          RUNNER_URL="$(curl -fsSL https://api.github.com/repos/actions/runner/releases/latest | jq -r '.assets[] | select(.name | test("^actions-runner-linux-x64-.*\\.tar\\.gz$")) | .browser_download_url' | head -n1)"
+          if [[ -z "$RUNNER_URL" || "$RUNNER_URL" == "null" ]]; then
+            echo "Could not find the latest x64 GitHub Actions runner release" >&2
+            exit 1
+          fi
+          curl -fsSL "$RUNNER_URL" -o runner.tar.gz
+          tar -xzf runner.tar.gz
+          rm -f runner.tar.gz
+          ./bin/installdependencies.sh
+          chown -R "$RUNNER_USER:$RUNNER_USER" "$RUNNER_DIR"
+
+          # The registration token is short-lived and is never printed.
+          runuser -u "$RUNNER_USER" -- "$RUNNER_DIR/config.sh" \
+            --unattended \
+            --url "https://github.com/$REPOSITORY" \
+            --token "$RUNNER_TOKEN" \
+            --name "$RUNNER_NAME" \
+            --labels "$RUNNER_LABEL" \
+            --no-default-labels \
+            --work "$BUILD_ROOT/runner-work" \
+            --ephemeral \
+            --disableupdate
+          unset RUNNER_TOKEN
+          ./svc.sh install "$RUNNER_USER"
+          ./svc.sh start
+          BOOTSTRAP
+          } > "$RUNNER_TEMP/waydroid-cloud-init.sh"
+          chmod 700 "$RUNNER_TEMP/waydroid-cloud-init.sh"
+          unset RUNNER_TOKEN
+
+      - name: Create Azure VM
+        shell: bash
+        env:
+          VM_NAME: ${{ steps.meta.outputs.vm_name }}
+        run: |
+          set -euo pipefail
+          az vm create \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --name "$VM_NAME" \
+            --location "$AZURE_LOCATION" \
+            --size "$AZURE_VM_SIZE" \
+            --image Ubuntu2404 \
+            --admin-username azureuser \
+            --generate-ssh-keys \
+            --os-disk-size-gb 128 \
+            --storage-sku StandardSSD_LRS \
+            --os-disk-delete-option Delete \
+            --data-disk-delete-option Delete \
+            --nic-delete-option Delete \
+            --attach-data-disks "${VM_NAME}-data" \
+            --public-ip-sku Standard \
+            --nsg-rule NONE \
+            --custom-data "$RUNNER_TEMP/waydroid-cloud-init.sh" \
+            --tags managedBy=waydroid-github-actions createdAt="$(date -u +'%Y-%m-%dT%H:%M:%SZ')" runId="$GITHUB_RUN_ID" \
+            --output none
+
+          # Tag every generated VM dependency, so the scheduled reaper can find them too.
+          while IFS= read -r resource_id; do
+            [[ -z "$resource_id" ]] && continue
+            az tag update --resource-id "$resource_id" --operation Merge \
+              --tags managedBy=waydroid-github-actions createdAt="$(date -u +'%Y-%m-%dT%H:%M:%SZ')" runId="$GITHUB_RUN_ID" \
+              --output none || true
+          done < <(az resource list --resource-group "$AZURE_RESOURCE_GROUP" \
+            --query "[?starts_with(name, '$VM_NAME')].id" --output tsv)
+
+      - name: Wait for ephemeral runner to come online
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          VM_NAME: ${{ steps.meta.outputs.vm_name }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 80); do
+            runners="$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100")"
+            if jq -e --arg name "$RUNNER_NAME" '.runners[]? | select(.name == $name and .status == "online")' <<<"$runners" >/dev/null; then
+              echo "Ephemeral runner is online: $RUNNER_NAME"
+              exit 0
+            fi
+            echo "Waiting for runner registration ($attempt/80) ..."
+            sleep 15
+          done
+          echo "Runner did not come online within 20 minutes." >&2
+          exit 1
+
+  build:
+    name: Sync and compile Android 15 ARM64 images
+    needs: provision
+    runs-on: ${{ needs.provision.outputs.runner_label }}
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    env:
+      ANDROID_BRANCH: lineage-22.2
+      WAYDROID_BRANCH: lineage-22.2
+      LUNCH_TARGET: ${{ inputs.lunch_target }}
+    steps:
+      - name: Check out workflow scripts
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build WayDroid ARM64 system and vendor images
+        shell: bash
+        run: ./scripts/build/build-waydroid-arm64.sh
+
+      - name: Upload images and logs as an Actions artifact
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: waydroid-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: waydroid-artifacts/
+          if-no-files-found: warn
+          retention-days: 30
+          compression-level: 1
+
+  publish:
+    name: Publish public GitHub prerelease
+    needs: build
+    if: ${{ success() && inputs.publish_release }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: waydroid-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: waydroid-artifacts
+
+      - name: Publish public prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="waydroid-arm64-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" \
+            waydroid-artifacts/system.img \
+            waydroid-artifacts/vendor.img \
+            waydroid-artifacts/SHA256SUMS \
+            waydroid-artifacts/build-info.txt \
+            waydroid-artifacts/manifest.xml \
+            --prerelease \
+            --title "WayDroid ARM64 Android 15 build ${GITHUB_RUN_ID}" \
+            --notes "Automated WayDroid-ATV Android 15 ARM64 build. See build-info.txt and SHA256SUMS."
+
+  cleanup:
+    name: Deallocate and delete temporary Azure resources
+    needs: [provision, build]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: azure-build
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      VM_NAME: wd-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Check out cleanup script
+        uses: actions/checkout@v4
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Create temporary GitHub App token for runner cleanup
+        id: app-token
+        if: ${{ always() }}
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GH_RUNNER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GH_RUNNER_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-administration: write
+
+      - name: Remove the ephemeral runner registration if it still exists
+        if: ${{ always() && steps.app-token.outputs.token != '' }}
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RUNNER_NAME: waydroid-${{ github.run_id }}-${{ github.run_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          runners="$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100")"
+          runner_id="$(jq -r --arg name "$RUNNER_NAME" '.runners[]? | select(.name == $name) | .id' <<<"$runners" | head -n1)"
+          if [[ -n "$runner_id" && "$runner_id" != "null" ]]; then
+            echo "Removing leftover GitHub runner registration $RUNNER_NAME ($runner_id)."
+            gh api --method DELETE "/repos/${GITHUB_REPOSITORY}/actions/runners/${runner_id}"
+          else
+            echo "No leftover GitHub runner registration found."
+          fi
+
+      - name: Delete this run's VM, disks and networking resources
+        if: ${{ always() }}
+        shell: bash
+        run: ./scripts/azure/cleanup-run.sh "$AZURE_RESOURCE_GROUP" "$VM_NAME"
