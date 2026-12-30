@@ -108,7 +108,18 @@ The supplied quota results showed a total regional vCPU limit of 6 and a four-vC
 
 The workflow defaults to `Standard_E4as_v4` in `polandcentral`; the other two Poland candidates are offered as alternatives. `Restrictions: []` is not a capacity reservation: Azure can still reject deployment for quota or regional capacity. The workflow does not request or raise quota.
 
-The VM uses Ubuntu 24.04, a 128-GiB OS disk and a 512-GiB Premium SSD data disk. The data disk holds the checkout, ccache, swapfile and outputs. The host is x86-64; the resulting Android images are ARM64.
+The VM uses Ubuntu 24.04, a 128-GiB OS disk and a 512-GiB Premium SSD data disk. The data disk holds the checkout, ccache, a 32-GiB SSD-backed swapfile and outputs. The host is x86-64; the resulting Android images are ARM64.
+
+### Memory pressure and compressed swap
+
+The bootstrap configures **zswap** in front of the SSD-backed swapfile; it does not create a separate zram swap device. zswap is demand-driven: pages are compressed when the kernel swaps them out, not continuously recompressed in the background. The default settings in this workflow are:
+
+- Compressor: selectable at dispatch; `lz4` is the default for lower CPU overhead, while `zstd` is available for a higher compression ratio at a higher CPU cost.
+- Maximum compressed-pool size: 25% of physical RAM (about 8 GiB on this VM); this is a cap, not a reservation.
+- zswap shrinker: enabled when the kernel exposes the setting.
+- `vm.swappiness=80` so reclaim can use the compressed swap cache before severe memory pressure.
+
+On this four-vCPU VM, `lz4` is the recommended starting point because it spends fewer CPU cycles compressing pages. Try `zstd` only if the memory-pressure reduction outweighs its extra CPU cost. Compare the Siso `memory stall` rate and build throughput. The build log's `memory stall N ms/s` comes from Chromium Siso sampling Linux PSI memory `some` once per second. For example, 800 ms/s means at least one task was stalled on memory for about 80% of that sample second; it is not by itself a fatal error and does not mean every task was stalled. Check `/proc/pressure/memory`, `/proc/meminfo`, `swapon --show`, and `/sys/module/zswap/parameters/` when diagnosing pressure.
 
 ## 4. Run a build
 
@@ -120,6 +131,7 @@ Recommended first run:
 - VM size: `Standard_E4as_v4`
 - Android version: `16` (Android 16 QPR2 / LineageOS 23.2)
 - Product variant: `arm64`
+- Swap compressor: `lz4` (try `zstd` only when testing higher compression)
 - Publish release: `false`
 
 Android 17 selects LineageOS 24.0 and QPR0 `cp2a`; treat that run as experimental. Do not select Android 17 expecting an upstream-published ARM64 image—the workflow compiles one from the ARM64 source product if the source build succeeds.
