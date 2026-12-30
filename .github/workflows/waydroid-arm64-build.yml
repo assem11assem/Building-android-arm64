@@ -25,16 +25,22 @@ on:
           - Standard_E4as_v4
           - Standard_E4_v4
           - Standard_E4s_v3
-      lunch_target:
-        description: Android 15 WayDroid ARM64 product
+      android_version:
+        description: Android version to build (16 is recommended; 17 ARM64 is experimental)
         type: choice
         required: true
-        default: lineage_waydroid_arm64-bp1a-userdebug
+        default: "16"
         options:
-          - lineage_waydroid_arm64-bp1a-userdebug
-          - lineage_waydroid_arm64_only-bp1a-userdebug
-          - lineage_waydroid_arm64-userdebug
-          - lineage_waydroid_arm64_only-userdebug
+          - "16"
+          - "17"
+      product_variant:
+        description: ARM64 application compatibility (arm64 includes 32-bit compatibility where supported)
+        type: choice
+        required: true
+        default: arm64
+        options:
+          - arm64
+          - arm64_only
       publish_release:
         description: Publish the images as a public prerelease (otherwise keep a 30-day Actions artifact)
         type: boolean
@@ -308,16 +314,15 @@ jobs:
           exit 1
 
   build:
-    name: Sync and compile Android 15 ARM64 images
+    name: Sync and compile Android ${{ inputs.android_version }} ARM64 images
     needs: provision
     runs-on: ${{ needs.provision.outputs.runner_label }}
     timeout-minutes: 1440
     permissions:
       contents: read
     env:
-      ANDROID_BRANCH: lineage-22.2
-      WAYDROID_BRANCH: lineage-22.2
-      LUNCH_TARGET: ${{ inputs.lunch_target }}
+      ANDROID_VERSION: ${{ inputs.android_version }}
+      PRODUCT_VARIANT: ${{ inputs.product_variant }}
       BUILD_JOBS: "2"
     steps:
       - name: Check out workflow scripts
@@ -333,7 +338,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: waydroid-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: waydroid-arm64-android${{ inputs.android_version }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: waydroid-artifacts/
           if-no-files-found: warn
           retention-days: 30
@@ -351,16 +356,17 @@ jobs:
       - name: Download build artifact
         uses: actions/download-artifact@v4
         with:
-          name: waydroid-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: waydroid-arm64-android${{ inputs.android_version }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: waydroid-artifacts
 
       - name: Publish public prerelease
         env:
           GH_TOKEN: ${{ github.token }}
+          ANDROID_VERSION: ${{ inputs.android_version }}
         shell: bash
         run: |
           set -euo pipefail
-          tag="waydroid-arm64-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          tag="waydroid-arm64-android${ANDROID_VERSION}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           gh release create "$tag" \
             waydroid-artifacts/system.img \
             waydroid-artifacts/vendor.img \
@@ -368,8 +374,8 @@ jobs:
             waydroid-artifacts/build-info.txt \
             waydroid-artifacts/manifest.xml \
             --prerelease \
-            --title "WayDroid ARM64 Android 15 build ${GITHUB_RUN_ID}" \
-            --notes "Automated WayDroid-ATV Android 15 ARM64 build. See build-info.txt and SHA256SUMS."
+            --title "WayDroid ARM64 Android ${ANDROID_VERSION} build ${GITHUB_RUN_ID}" \
+            --notes "Automated WayDroid-ATV Android ${ANDROID_VERSION} ARM64 source build. See build-info.txt and SHA256SUMS. Android 17 ARM64 is experimental; upstream does not currently publish an official ARM64 image."
 
   cleanup:
     name: Deallocate and delete temporary Azure resources
