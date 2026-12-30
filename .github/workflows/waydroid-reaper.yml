@@ -11,13 +11,13 @@ permissions:
 
 jobs:
   reap:
-    name: Remove build resources older than 8 hours
+    name: Remove build resources older than 30 hours
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: azure-build
     env:
       AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
-      STALE_AFTER_SECONDS: "28800"
+      STALE_AFTER_SECONDS: "108000"
     steps:
       - name: Check out cleanup script
         uses: actions/checkout@v4
