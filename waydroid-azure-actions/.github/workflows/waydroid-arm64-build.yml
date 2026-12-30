@@ -307,7 +307,7 @@ jobs:
 
       - name: Build WayDroid ARM64 system and vendor images
         shell: bash
-        run: ./scripts/build/build-waydroid-arm64.sh
+        run: bash scripts/build/build-waydroid-arm64.sh
 
       - name: Upload images and logs as an Actions artifact
         if: ${{ always() }}
@@ -406,4 +406,4 @@ jobs:
       - name: Delete this run's VM, disks and networking resources
         if: ${{ always() }}
         shell: bash
-        run: ./scripts/azure/cleanup-run.sh "$AZURE_RESOURCE_GROUP" "$VM_NAME"
+        run: bash scripts/azure/cleanup-run.sh "$AZURE_RESOURCE_GROUP" "$VM_NAME"
