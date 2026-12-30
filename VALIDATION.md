@@ -30,3 +30,13 @@ Not performed:
 - Build-job timeout: 24 hours.
 - Stale-resource reaper threshold: 30 hours.
 - 32 GiB RAM is below the usual Android build recommendation; swap does not guarantee a successful build.
+
+
+## Compressed swap update
+
+- The VM already uses a 32-GiB swapfile on its attached Premium SSD data disk.
+- Added zswap in front of that swapfile instead of creating a separate zram device.
+- Configures a selectable lz4 (default) or zstd compressor, a 25% maximum zswap pool, shrinker where available, and swappiness 80.
+- Bootstrap logs the active compressor, swap devices, and initial memory PSI.
+- zswap is configured at provisioning time; no bootloader change or extra reboot is needed.
+- Static shell/YAML checks are required after this update; no live Azure VM or Android build has been run as part of this package edit.
