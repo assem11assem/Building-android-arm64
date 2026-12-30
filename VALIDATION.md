@@ -8,6 +8,8 @@ Checks performed on this package before delivery:
 - The embedded cloud-init bootstrap script extracted from the build workflow passed `bash -n`.
 - A credential hygiene scan found no PEM/key/certificate files or embedded Azure client secrets, GitHub PATs, or private-key headers.
 - Workflow triggers, job dependencies, cleanup conditions, run-specific resource names, and region/VM-size allow-lists were inspected.
+- Build, STOP, reaper, and cleanup workflows invoke shell scripts with `bash`, avoiding failures when the repository checkout has mode `100644` rather than executable mode `100755`.
+- Added explicit GitHub App installation troubleshooting for repository-installation 404 errors and manual Azure VM deallocate/delete commands.
 
 Not performed:
 
