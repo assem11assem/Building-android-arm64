@@ -61,7 +61,7 @@ jobs:
 
           for run_prefix in "${!stale_runs[@]}"; do
             echo "Reaping stale WayDroid Azure resources for $run_prefix."
-            ./scripts/azure/cleanup-run.sh "$AZURE_RESOURCE_GROUP" "$run_prefix"
+            bash scripts/azure/cleanup-run.sh "$AZURE_RESOURCE_GROUP" "$run_prefix"
           done
 
           if ((${#stale_runs[@]} == 0)); then
