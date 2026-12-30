@@ -1,29 +1,32 @@
 # Validation status
 
-Checks performed on this package before delivery:
+Static checks performed for the Android 16/17 edition:
 
-- All three GitHub Actions workflow YAML files parsed successfully with PyYAML.
-- Every inline `run:` shell block in the three workflows passed `bash -n`.
-- All standalone shell scripts passed `bash -n`.
-- The embedded cloud-init bootstrap script extracted from the build workflow passed `bash -n`.
-- A credential hygiene scan found no PEM/key/certificate files or embedded Azure client secrets, GitHub PATs, or private-key headers.
-- Workflow triggers, job dependencies, cleanup conditions, run-specific resource names, and region/VM-size allow-lists were inspected.
-- Build, STOP, reaper, and cleanup workflows invoke shell scripts with `bash`, avoiding failures when the repository checkout has mode `100644` rather than executable mode `100755`.
-- Added explicit GitHub App installation troubleshooting for repository-installation 404 errors and manual Azure VM deallocate/delete commands.
+- Workflow YAML syntax checked with PyYAML.
+- Every inline workflow shell block checked with `bash -n`.
+- All standalone shell scripts checked with `bash -n`.
+- Embedded cloud-init bootstrap extracted and checked with `bash -n`.
+- ZIP archive integrity checked after packaging.
+- Credential hygiene scan performed: no PEM/key/certificate files or embedded Azure client secrets, GitHub PATs, or private-key headers.
+- Confirmed Android 16 QPR2 source branch `lineage-23.2`, WayDroid manifest branch `lineage-23.2`, manifest SDK 36, and ARM64 product definitions from upstream raw files.
+- Confirmed Android 17 QPR0 source branch `lineage-24.0`, WayDroid manifest branch `lineage-24.0`, manifest SDK 37, and ARM64 product definitions from upstream raw files.
+- Confirmed Android 16/17 manifests use `refs/heads/14-x86/ffmpeg-7.1` for `external/stagefright-plugins`; the obsolete Android 15 patch is removed.
+- Confirmed the upstream Android 17 QPR0 release notice says ARM64 images are not available. Android 17 ARM64 is therefore marked experimental in the workflow and documentation.
+- Confirmed the workflow remains manual-only and retains per-run cleanup, STOP, and stale-resource reaper jobs.
 
 Not performed:
 
-- No Azure resources were created and no GitHub App, GitHub Environment, or OIDC trust was configured. Those steps require the repository owner's Azure and GitHub accounts.
-- No live GitHub Actions run or Android build was executed. Therefore this package is prepared and statically syntax-checked, but it is not represented as a proven successful build. Azure SKU quota/capacity and upstream build compatibility must be confirmed by the first run.
+- No Azure resource deployment, GitHub App authentication, OIDC exchange, live GitHub Actions run, or Android compile was executed.
+- No live capacity reservation was made in Azure.
+- Android 17 image runtime compatibility was not tested on a Raspberry Pi 5; older WayDroid hosts have reported API 37 Binder/AIDL compatibility issues.
 - `actionlint` and `shellcheck` were not available in the local validation environment.
 
+## Constrained Azure student configuration
 
-## Student quota variant
-
-- Default VM: `Standard_E4as_v4` in `polandcentral`
-- Alternatives: `Standard_E4_v4`, `Standard_E4s_v3`
-- Build parallelism: 2 jobs
-- Swap: 32 GiB on the 512-GB build data disk
-- Build job timeout: 24 hours
-- Stale-resource reaper: 30 hours
-- This is a best-effort constrained build configuration, not a guarantee of Android build success.
+- Default VM: `Standard_E4as_v4` in `polandcentral`.
+- Alternatives: `Standard_E4_v4`, `Standard_E4s_v3`.
+- Build parallelism: 2 jobs.
+- Swap: 32 GiB on the 512-GiB build data disk.
+- Build-job timeout: 24 hours.
+- Stale-resource reaper threshold: 30 hours.
+- 32 GiB RAM is below the usual Android build recommendation; swap does not guarantee a successful build.
