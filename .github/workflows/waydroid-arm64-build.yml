@@ -41,6 +41,14 @@ on:
         options:
           - arm64
           - arm64_only
+      swap_compressor:
+        description: zswap compressor (lz4 is faster on this 4-vCPU VM; zstd compresses more but uses more CPU)
+        type: choice
+        required: true
+        default: lz4
+        options:
+          - lz4
+          - zstd
       publish_release:
         description: Publish the images as a public prerelease (otherwise keep a 30-day Actions artifact)
         type: boolean
@@ -155,6 +163,7 @@ jobs:
           RUNNER_TOKEN: ${{ steps.runner-token.outputs.token }}
           VM_NAME: ${{ steps.meta.outputs.vm_name }}
           RUNNER_LABEL_VALUE: ${{ steps.meta.outputs.runner_label }}
+          ZSWAP_COMPRESSOR: ${{ inputs.swap_compressor }}
         run: |
           set -euo pipefail
           # %q safely quotes the token before placing it in the temporary cloud-init file.
@@ -162,6 +171,7 @@ jobs:
           REPO_Q="$(printf '%q' "$GITHUB_REPOSITORY")"
           NAME_Q="$(printf '%q' "$RUNNER_NAME")"
           LABEL_Q="$(printf '%q' "$RUNNER_LABEL_VALUE")"
+          COMPRESSOR_Q="$(printf '%q' "$ZSWAP_COMPRESSOR")"
           {
             printf '%s\n' \
               '#!/usr/bin/env bash' \
@@ -169,7 +179,8 @@ jobs:
               "RUNNER_TOKEN=$TOKEN_Q" \
               "REPOSITORY=$REPO_Q" \
               "RUNNER_NAME=$NAME_Q" \
-              "RUNNER_LABEL=$LABEL_Q"
+              "RUNNER_LABEL=$LABEL_Q" \
+              "ZSWAP_COMPRESSOR=$COMPRESSOR_Q"
             cat <<'BOOTSTRAP'
           exec > >(tee -a /var/log/waydroid-runner-bootstrap.log) 2>&1
           umask 077
@@ -223,7 +234,47 @@ jobs:
           if ! grep -qF "$SWAPFILE none swap sw 0 0" /etc/fstab; then
             echo "$SWAPFILE none swap sw 0 0" >> /etc/fstab
           fi
-          sysctl -w vm.swappiness=20
+          # Use zswap as a compressed cache in front of the SSD-backed
+          # swapfile above. This is preferable to adding a second swap device
+          # (zram) when a disk-backed swapfile already exists.
+          # zswap compresses pages on swap-out; it is demand-driven, not a
+          # continuously running background compressor.
+          sysctl -w vm.swappiness=80
+          ZSWAP_PARAMS=/sys/module/zswap/parameters
+          if [[ ! -d "$ZSWAP_PARAMS" ]]; then
+            modprobe zswap 2>/dev/null || true
+          fi
+          if [[ -d "$ZSWAP_PARAMS" ]]; then
+            # lz4 is the default for this 4-vCPU builder because it is cheaper
+            # in CPU time. zstd is selectable for a higher compression ratio,
+            # at the cost of extra CPU cycles during a memory-bound build.
+            case "${ZSWAP_COMPRESSOR:-lz4}" in
+              lz4|zstd) SELECTED_COMPRESSOR="${ZSWAP_COMPRESSOR:-lz4}" ;;
+              *) echo "Invalid zswap compressor: $ZSWAP_COMPRESSOR" >&2; exit 2 ;;
+            esac
+            if [[ -w "$ZSWAP_PARAMS/compressor" ]]; then
+              if ! printf '%s\n' "$SELECTED_COMPRESSOR" > "$ZSWAP_PARAMS/compressor" 2>/dev/null; then
+                echo "WARNING: $SELECTED_COMPRESSOR unavailable; trying lz4."
+                printf '%s\n' lz4 > "$ZSWAP_PARAMS/compressor" 2>/dev/null || true
+              fi
+            fi
+            # 25% of 32-GiB RAM = at most ~8 GiB compressed pool.
+            # This is a cap, not a preallocated reservation.
+            if [[ -w "$ZSWAP_PARAMS/max_pool_percent" ]]; then
+              printf '%s\n' 25 > "$ZSWAP_PARAMS/max_pool_percent"
+            fi
+            if [[ -w "$ZSWAP_PARAMS/shrinker_enabled" ]]; then
+              printf '%s\n' 1 > "$ZSWAP_PARAMS/shrinker_enabled"
+            fi
+            printf '%s\n' 1 > "$ZSWAP_PARAMS/enabled"
+            echo "zswap enabled: compressor=$(cat "$ZSWAP_PARAMS/compressor" 2>/dev/null || echo unknown), max_pool_percent=$(cat "$ZSWAP_PARAMS/max_pool_percent" 2>/dev/null || echo unknown)"
+          else
+            echo "WARNING: zswap is unavailable in this kernel; continuing with SSD-backed swapfile only."
+          fi
+          echo "Swap devices:"
+          swapon --show
+          echo "Memory pressure at bootstrap:"
+          cat /proc/pressure/memory || true
 
           chown -R "$RUNNER_USER:$RUNNER_USER" "$BUILD_ROOT"
 
