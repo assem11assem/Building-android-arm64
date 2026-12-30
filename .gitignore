@@ -1,0 +1,15 @@
+# Never commit local credentials or PEM files
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+.env
+.env.*
+.azure/
+azureProfile.json
+
+# Local build outputs
+waydroid-artifacts/
+android/
+ccache/
