@@ -228,11 +228,11 @@ jobs:
           mkdir -p "$BUILD_ROOT/runner-work" "$BUILD_ROOT/ccache" "$BUILD_ROOT/tmp"
 
           # The 32-GiB RAM VM is below Google's 64-GiB AOSP recommendation.
-          # Add a 48-GiB SSD-backed swapfile as a last-resort safety margin.
+          # Add a 100-GiB SSD-backed swapfile as a last-resort safety margin.
           # Heavy swapping can make compilation extremely slow; it is not RAM.
           SWAPFILE="$BUILD_ROOT/swapfile"
           if [[ ! -f "$SWAPFILE" ]]; then
-            fallocate -l 48G "$SWAPFILE"
+            fallocate -l 100G "$SWAPFILE"
             chmod 600 "$SWAPFILE"
             mkswap "$SWAPFILE"
           fi
