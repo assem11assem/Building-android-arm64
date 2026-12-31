@@ -149,7 +149,7 @@ printf 'memory='; free -h
 printf 'disk='; df -h "$BUILD_ROOT"
 
 sudo apt-get update
-sudo apt-get install -y --no-install-recommends \
+sudo apt-get install -y  \
   bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
   git git-lfs gnupg gperf imagemagick kmod protobuf-compiler \
   python3-protobuf python3-setuptools python3-mako python3-yaml \
