@@ -155,8 +155,17 @@ sudo apt-get install -y --no-install-recommends \
   python3-protobuf python3-setuptools python3-mako python3-yaml \
   lib32readline-dev lib32z1-dev lib32ncurses-dev libdw-dev libelf-dev libgnutls28-dev \
   liblz4-tool lz4 libssl-dev libxml2 libxml2-utils lzop pngcrush \
-  rsync schedtool squashfs-tools xsltproc xxd zip zlib1g-dev \
+  rsync schedtool squashfs-tools unzip xsltproc xxd zip zlib1g-dev \
   erofs-utils libncurses-dev
+
+# unzip is required by Android build rules running inside Soong sbox sandboxes.
+# It must be explicitly installed because this bootstrap uses --no-install-recommends.
+if ! command -v unzip >/dev/null 2>&1; then
+  echo "ERROR: unzip is missing after dependency installation; refusing to start the Android build." >&2
+  exit 1
+fi
+printf 'unzip=%s\n' "$(command -v unzip)"
+unzip -v | head -n 1
 
 # The old WayDroid instructions name libsdl1.2-dev; Ubuntu 24.04 may expose
 # the compatibility package under a different name. Install the first one
