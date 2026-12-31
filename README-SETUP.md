@@ -195,3 +195,7 @@ A successful build only proves that the images compiled. It does not prove that 
 - [Android 17 QPR0 upstream release notes](https://github.com/WayDroid-ATV/waydroid-builds/releases/tag/20261017)
 - [Azure OIDC for GitHub Actions](https://learn.microsoft.com/azure/developer/github/connect-from-azure-openid-connect)
 - [GitHub App token action](https://github.com/actions/create-github-app-token)
+
+### Build failure: `unzip: command not found`
+
+The build bootstrap explicitly installs the Ubuntu `unzip` package. This is required by Soong sandboxed resource-generation rules. The VM setup uses `apt-get --no-install-recommends`, so `unzip` must remain in the explicit package list; it is not enough for it to appear as an Ubuntu recommended package. The script verifies `command -v unzip` before starting the build.
