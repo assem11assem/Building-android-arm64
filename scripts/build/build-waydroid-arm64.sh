@@ -6,7 +6,8 @@ export TERM="${TERM:-dumb}"
 
 ANDROID_VERSION="${ANDROID_VERSION:-16}"
 PRODUCT_VARIANT="${PRODUCT_VARIANT:-arm64}"
-BUILD_JOBS="${BUILD_JOBS:-2}"
+BUILD_JOBS="${BUILD_JOBS:-1}"
+REPO_SYNC_JOBS="${REPO_SYNC_JOBS:-4}"
 BUILD_ROOT="${BUILD_ROOT:-/mnt/build}"
 SOURCE_DIR="$BUILD_ROOT/android"
 CCACHE_DIR="$BUILD_ROOT/ccache"
@@ -64,8 +65,65 @@ fi
 mkdir -p "$LOG_DIR" "$CCACHE_DIR" "$ARTIFACT_DIR"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
+MEMORY_MONITOR_PID=""
+
+collect_memory_diagnostics() {
+  {
+    echo
+    echo "========== FINAL MEMORY DIAGNOSTICS =========="
+    date -u +'%Y-%m-%dT%H:%M:%SZ'
+    echo "--- free -h ---"
+    free -h || true
+    echo "--- swapon --show ---"
+    swapon --show || true
+    echo "--- /proc/pressure/memory ---"
+    cat /proc/pressure/memory 2>/dev/null || true
+    echo "--- selected /proc/meminfo ---"
+    grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree|SwapCached|Zswap|Zswapped):' /proc/meminfo || true
+    echo "--- zswap parameters ---"
+    if [[ -d /sys/module/zswap/parameters ]]; then
+      for f in enabled compressor max_pool_percent shrinker_enabled; do
+        [[ -r "/sys/module/zswap/parameters/$f" ]] && printf '%s=' "$f" && cat "/sys/module/zswap/parameters/$f"
+      done
+    else
+      echo "zswap sysfs parameters unavailable"
+    fi
+    echo "--- cgroup memory events ---"
+    cat /sys/fs/cgroup/memory.events 2>/dev/null || true
+    cat /sys/fs/cgroup/memory.current 2>/dev/null || true
+    cat /sys/fs/cgroup/memory.max 2>/dev/null || true
+    echo "--- kernel OOM / kill messages ---"
+    sudo journalctl -k -b --no-pager -o short-iso 2>/dev/null | grep -Ei 'out of memory|oom-kill|oom_reaper|killed process|memory cgroup' | tail -n 200 || true
+    sudo dmesg -T 2>/dev/null | grep -Ei 'out of memory|oom-kill|oom_reaper|killed process|memory cgroup' | tail -n 200 || true
+    echo "========== END MEMORY DIAGNOSTICS =========="
+  } >> "$ARTIFACT_DIR/memory-diagnostics.log" 2>&1 || true
+}
+
+start_memory_monitor() {
+  (
+    while :; do
+      {
+        echo
+        echo "========== MEMORY SAMPLE $(date -u +'%Y-%m-%dT%H:%M:%SZ') =========="
+        free -h || true
+        grep -E '^(MemAvailable|SwapTotal|SwapFree|SwapCached|Zswap|Zswapped):' /proc/meminfo || true
+        cat /proc/pressure/memory 2>/dev/null || true
+        swapon --show || true
+        if [[ -r /sys/fs/cgroup/memory.events ]]; then cat /sys/fs/cgroup/memory.events; fi
+      } 2>&1
+      sleep 60
+    done
+  ) >> "$ARTIFACT_DIR/memory-monitor.log" 2>&1 &
+  MEMORY_MONITOR_PID=$!
+}
+
 finish() {
   rc=$?
+  if [[ -n "${MEMORY_MONITOR_PID:-}" ]]; then
+    kill "$MEMORY_MONITOR_PID" 2>/dev/null || true
+    wait "$MEMORY_MONITOR_PID" 2>/dev/null || true
+  fi
+  collect_memory_diagnostics
   {
     echo "exit_code=$rc"
     echo "finished_utc=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
@@ -84,8 +142,8 @@ mkdir -p "$TMPDIR"
 
 printf '\n=== WayDroid ARM64 Android build ===\n'
 printf 'started_utc=%s\n' "$BUILD_START_UTC"
-printf 'android_version=%s\nandroid_label=%s\nandroid_branch=%s\nwaydroid_branch=%s\nwaydroid_patch_sdk=%s\nproduct_variant=%s\nlunch_target=%s\nbuild_jobs=%s\n' \
-  "$ANDROID_VERSION" "$ANDROID_LABEL" "$ANDROID_BRANCH" "$WAYDROID_BRANCH" "$WAYDROID_PATCH_SDK" "$PRODUCT_VARIANT" "$LUNCH_TARGET" "$BUILD_JOBS"
+printf 'android_version=%s\nandroid_label=%s\nandroid_branch=%s\nwaydroid_branch=%s\nwaydroid_patch_sdk=%s\nproduct_variant=%s\nlunch_target=%s\nbuild_jobs=%s\nrepo_sync_jobs=%s\n' \
+  "$ANDROID_VERSION" "$ANDROID_LABEL" "$ANDROID_BRANCH" "$WAYDROID_BRANCH" "$WAYDROID_PATCH_SDK" "$PRODUCT_VARIANT" "$LUNCH_TARGET" "$BUILD_JOBS" "$REPO_SYNC_JOBS"
 printf 'host=%s\n' "$(uname -a)"
 printf 'memory='; free -h
 printf 'disk='; df -h "$BUILD_ROOT"
@@ -124,6 +182,10 @@ fi
 
 ccache -M 20G
 
+# Stream low-overhead memory samples to the Actions log artifact throughout
+# the build. The EXIT handler also records kernel OOM messages if available.
+start_memory_monitor
+
 git config --global user.name "WayDroid Azure Builder"
 git config --global user.email "waydroid-builder@users.noreply.github.com"
 
@@ -155,7 +217,7 @@ else
   exit 1
 fi
 
-repo sync -j"$BUILD_JOBS"
+repo sync -j"$REPO_SYNC_JOBS"
 source build/envsetup.sh
 apply-waydroid-patches
 lunch "$LUNCH_TARGET"
