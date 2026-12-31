@@ -51,3 +51,8 @@ Not performed:
 - Build script records periodic memory/PSI/swap/cgroup samples and final kernel OOM diagnostics in `memory-monitor.log` and `memory-diagnostics.log`.
 - Static YAML and shell syntax checks must be rerun before use.
 - No live Azure VM deployment or Android build has been executed as part of this package preparation.
+
+
+## Follow-up dependency fix from run 52963773807
+
+The uploaded build log showed the actual Ninja failure was `sbox_command.0.bash: line 1: unzip: command not found` (exit 127), not an OOM kill. The bootstrap now explicitly installs `unzip` despite using `--no-install-recommends`, verifies it is on PATH before invoking the build, and documents this dependency. The run's memory monitor separately showed sustained memory pressure (peak observed swap usage approximately 41 GiB; minimum MemAvailable approximately 1.04 GiB), but its final memory diagnostics showed no active OOM condition at exit.
