@@ -49,6 +49,14 @@ on:
         options:
           - lz4
           - zstd
+      build_jobs:
+        description: Parallel build jobs (1 is recommended for the 32-GiB Azure VM)
+        type: choice
+        required: true
+        default: "1"
+        options:
+          - "1"
+          - "2"
       publish_release:
         description: Publish the images as a public prerelease (otherwise keep a 30-day Actions artifact)
         type: boolean
@@ -219,12 +227,12 @@ jobs:
           mount "$BUILD_ROOT" || mount -a
           mkdir -p "$BUILD_ROOT/runner-work" "$BUILD_ROOT/ccache" "$BUILD_ROOT/tmp"
 
-          # Android builds can exceed 32 GiB RAM. Add a 32-GiB swapfile on
-          # the dedicated 512-GB build disk; swap is a safety margin, not
-          # a substitute for physical RAM and can make compilation slower.
+          # The 32-GiB RAM VM is below Google's 64-GiB AOSP recommendation.
+          # Add a 48-GiB SSD-backed swapfile as a last-resort safety margin.
+          # Heavy swapping can make compilation extremely slow; it is not RAM.
           SWAPFILE="$BUILD_ROOT/swapfile"
           if [[ ! -f "$SWAPFILE" ]]; then
-            fallocate -l 32G "$SWAPFILE"
+            fallocate -l 48G "$SWAPFILE"
             chmod 600 "$SWAPFILE"
             mkswap "$SWAPFILE"
           fi
@@ -239,7 +247,8 @@ jobs:
           # (zram) when a disk-backed swapfile already exists.
           # zswap compresses pages on swap-out; it is demand-driven, not a
           # continuously running background compressor.
-          sysctl -w vm.swappiness=80
+          # Prefer zswap-backed swap earlier under sustained memory pressure.
+          sysctl -w vm.swappiness=100
           ZSWAP_PARAMS=/sys/module/zswap/parameters
           if [[ ! -d "$ZSWAP_PARAMS" ]]; then
             modprobe zswap 2>/dev/null || true
@@ -374,7 +383,8 @@ jobs:
     env:
       ANDROID_VERSION: ${{ inputs.android_version }}
       PRODUCT_VARIANT: ${{ inputs.product_variant }}
-      BUILD_JOBS: "2"
+      BUILD_JOBS: ${{ inputs.build_jobs }}
+      REPO_SYNC_JOBS: "4"
     steps:
       - name: Check out workflow scripts
         uses: actions/checkout@v4
