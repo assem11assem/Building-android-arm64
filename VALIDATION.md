@@ -40,3 +40,14 @@ Not performed:
 - Bootstrap logs the active compressor, swap devices, and initial memory PSI.
 - zswap is configured at provisioning time; no bootloader change or extra reboot is needed.
 - Static shell/YAML checks are required after this update; no live Azure VM or Android build has been run as part of this package edit.
+
+
+## Memory-pressure revision
+
+- Workflow compile parallelism is selectable as 1 or 2 and defaults to 1; repository sync stays at 4 jobs.
+- SSD-backed swapfile increased from 32 GiB to 48 GiB.
+- zswap remains enabled where supported, with LZ4 as the default compressor, 25% pool cap and shrinker enabled.
+- `vm.swappiness` is set to 100.
+- Build script records periodic memory/PSI/swap/cgroup samples and final kernel OOM diagnostics in `memory-monitor.log` and `memory-diagnostics.log`.
+- Static YAML and shell syntax checks must be rerun before use.
+- No live Azure VM deployment or Android build has been executed as part of this package preparation.
