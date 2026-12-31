@@ -198,7 +198,7 @@ jobs:
 
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl jq tar gzip git git-lfs sudo
+          apt-get install -y  ca-certificates curl jq tar gzip git git-lfs sudo
 
           if ! id "$RUNNER_USER" >/dev/null 2>&1; then
             useradd --create-home --shell /bin/bash "$RUNNER_USER"
