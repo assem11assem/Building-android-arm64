@@ -108,7 +108,7 @@ The supplied quota results showed a total regional vCPU limit of 6 and a four-vC
 
 The workflow defaults to `Standard_E4as_v4` in `polandcentral`; the other two Poland candidates are offered as alternatives. `Restrictions: []` is not a capacity reservation: Azure can still reject deployment for quota or regional capacity. The workflow does not request or raise quota.
 
-The VM uses Ubuntu 24.04, a 128-GiB OS disk and a 512-GiB Premium SSD data disk. The data disk holds the checkout, ccache, a 32-GiB SSD-backed swapfile and outputs. The host is x86-64; the resulting Android images are ARM64.
+The VM uses Ubuntu 24.04, a 128-GiB OS disk and a 512-GiB Premium SSD data disk. The data disk holds the checkout, ccache, a 48-GiB SSD-backed swapfile and outputs. The host is x86-64; the resulting Android images are ARM64.
 
 ### Memory pressure and compressed swap
 
@@ -117,7 +117,7 @@ The bootstrap configures **zswap** in front of the SSD-backed swapfile; it does 
 - Compressor: selectable at dispatch; `lz4` is the default for lower CPU overhead, while `zstd` is available for a higher compression ratio at a higher CPU cost.
 - Maximum compressed-pool size: 25% of physical RAM (about 8 GiB on this VM); this is a cap, not a reservation.
 - zswap shrinker: enabled when the kernel exposes the setting.
-- `vm.swappiness=80` so reclaim can use the compressed swap cache before severe memory pressure.
+- `vm.swappiness=100` to make swap reclaim more willing under sustained pressure.
 
 On this four-vCPU VM, `lz4` is the recommended starting point because it spends fewer CPU cycles compressing pages. Try `zstd` only if the memory-pressure reduction outweighs its extra CPU cost. Compare the Siso `memory stall` rate and build throughput. The build log's `memory stall N ms/s` comes from Chromium Siso sampling Linux PSI memory `some` once per second. For example, 800 ms/s means at least one task was stalled on memory for about 80% of that sample second; it is not by itself a fatal error and does not mean every task was stalled. Check `/proc/pressure/memory`, `/proc/meminfo`, `swapon --show`, and `/sys/module/zswap/parameters/` when diagnosing pressure.
 
@@ -136,7 +136,15 @@ Recommended first run:
 
 Android 17 selects LineageOS 24.0 and QPR0 `cp2a`; treat that run as experimental. Do not select Android 17 expecting an upstream-published ARM64 image—the workflow compiles one from the ARM64 source product if the source build succeeds.
 
-The build uses two compilation jobs and a 32-GiB swapfile on the data disk. 32 GiB physical RAM is below the usual Android build recommendation; swap is much slower than RAM and does not guarantee success. The build job has a 24-hour timeout. A cold source sync plus compile may exceed that limit on a four-vCPU VM.
+The build defaults to one compilation job (selectable as 1 or 2 in workflow inputs), uses four parallel `repo sync` jobs, and has a 48-GiB swapfile on the data disk. 32 GiB physical RAM is below Google's AOSP build recommendation of 64 GiB; swap is much slower than RAM and does not guarantee success. The build job has a 24-hour timeout. A cold source sync plus compile may exceed that limit on a four-vCPU VM.
+
+### Diagnosing exit 137 / OOM kills
+
+Exit code 137 means the process received SIGKILL; during a memory-bound Soong bootstrap with high Linux PSI memory stalls, the kernel OOM killer or a cgroup memory limit is the leading suspect. It is not proven until kernel/cgroup evidence is collected. This workflow records periodic `memory-monitor.log` samples and a final `memory-diagnostics.log` with swap status, zswap parameters, PSI, cgroup `memory.events`, and kernel OOM messages. These files are uploaded with the build artifact when the Actions job remains alive long enough to upload.
+
+The `298/298` count in the Soong output is the bootstrap Ninja graph/tool generation phase, not completion of the full Android image build. If `soong_build` is killed while analyzing `Android.bp`, the `systemimage`/`vendorimage` targets have not yet begun.
+
+Try one build with `build_jobs=1` and the default `lz4` zswap compressor. Repository synchronization remains at four jobs so the slower single-job setting only affects compilation. A 48-GiB SSD swapfile is a safety net, not equivalent to 48 GiB of RAM; if sustained swapping continues, the build may become extremely slow. Google's AOSP host guidance specifies at least 64 GiB RAM. For reliable full builds, use a host with 64 GiB or more physical RAM.
 
 A successful Actions artifact includes `system.img`, `vendor.img`, the pinned `manifest.xml`, `build-info.txt`, `SHA256SUMS`, build status and build log. Artifacts are retained for 30 days. Publishing is optional; if enabled, the images are uploaded to a public GitHub prerelease.
 
